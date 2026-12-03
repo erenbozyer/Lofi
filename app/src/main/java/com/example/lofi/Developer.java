@@ -81,6 +81,7 @@ public final class Developer {
                 src.getPixels(band, 0, w, 0, y, w, rows);
                 WhiteBalance.apply(band, 0, w * rows, gains);
 
+                final int yStart = y;
                 CountDownLatch latch = new CountDownLatch(PARTS);
                 for (int p = 0; p < PARTS; p++) {
                     final int from = rows * p / PARTS;
@@ -89,7 +90,7 @@ public final class Developer {
                         int[] line = new int[w];
                         for (int r = from; r < to; r++) {
                             System.arraycopy(band, r * w, line, 0, w);
-                            engine.processRow(y + r, line, line);
+                            engine.processRow(yStart + r, line, line);
                             System.arraycopy(line, 0, band, r * w, w);
                         }
                         latch.countDown();
