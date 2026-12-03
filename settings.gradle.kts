@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Lofi24Clone"
+rootProject.name = "Lofi"
 include(":app")

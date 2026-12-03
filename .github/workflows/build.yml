@@ -1,4 +1,4 @@
-name: Build APK
+name: Build Lofi APK
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
 
 jobs:
   debug:
-    name: Derle (debug APK)
+    name: Lofi derle (debug APK)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,13 +28,13 @@ jobs:
       - name: APK'yı yükle
         uses: actions/upload-artifact@v4
         with:
-          name: lofi24-debug-apk
+          name: lofi-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
   release:
-    name: Derle (imzalı release APK)
+    name: Lofi derle (imzalı release APK)
     if: github.event_name != 'pull_request'
     needs: debug
     runs-on: ubuntu-latest
@@ -74,7 +74,7 @@ jobs:
         if: hashFiles('app/build/outputs/apk/release/*.apk') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: lofi24-release-apk
+          name: lofi-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14

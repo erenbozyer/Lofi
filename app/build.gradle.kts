@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace = "com.example.lofi24clone"
+    namespace = "com.example.lofi"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.example.lofi24clone"
+        applicationId = "com.example.lofi"
         minSdk = 21
         targetSdk = 34
         versionCode = 1
