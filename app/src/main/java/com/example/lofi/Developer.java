@@ -1,0 +1,110 @@
+package com.example.lofi;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.util.Log;
+
+import com.example.lofi.engine.FilmEngine;
+import com.example.lofi.engine.FilmStock;
+import com.example.lofi.engine.WhiteBalance;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Arkaplan efekt hattı.
+ * Referans uygulamadakiyle aynı mimari: WakeLock'lu "lab" thread'i,
+ * 2-4 parçalı ExecutorService havuzu, 64 satırlık bantlar, CountDownLatch.
+ */
+public final class Developer {
+
+    private static final String TAG = "LofiDeveloper";
+    private static final int BAND = 64;
+    private static final int PARTS = Math.max(2, Math.min(4,
+            Runtime.getRuntime().availableProcessors()));
+
+    public interface Listener {
+        void onProgress(int doneRows, int totalRows);
+        void onResult(Bitmap result);
+        void onError(Exception e);
+    }
+
+    /** Arkaplanda başlatır; geri çağrılar ana iş parçacığında gelir. */
+    public static void develop(Context context, Bitmap src, FilmStock stock, long seed, Listener listener) {
+        final Context app = context.getApplicationContext();
+        final Handler ui = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            try {
+                Bitmap result = process(app, src, stock, seed,
+                        (done, total) -> ui.post(() -> listener.onProgress(done, total)));
+                ui.post(() -> listener.onResult(result));
+            } catch (Exception e) {
+                Log.e(TAG, "develop failed", e);
+                ui.post(() -> listener.onError(e));
+            }
+        }, "lab").start();
+    }
+
+    private static Bitmap process(Context ctx, Bitmap src, FilmStock stock, long seed,
+                                  Progress progress) throws InterruptedException {
+        PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+        PowerManager.WakeLock lock = pm == null ? null : pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Lofi:lab");
+        if (lock != null) lock.acquire(2 * 60 * 60 * 1000L);
+
+        ExecutorService pool = Executors.newFixedThreadPool(PARTS);
+        try {
+            int w = src.getWidth();
+            int h = src.getHeight();
+
+            // 1/4 örnekli önizleme -> beyaz denge + yardımcı haritalar
+            int tw = Math.max(1, w / 4);
+            int th = Math.max(1, h / 4);
+            Bitmap small = Bitmap.createScaledBitmap(src, tw, th, true);
+            int[] thumb = new int[tw * th];
+            small.getPixels(thumb, 0, tw, 0, 0, tw, th);
+            small.recycle();
+
+            float[] gains = WhiteBalance.gains(thumb, thumb.length);
+            WhiteBalance.apply(thumb, 0, thumb.length, gains);
+
+            FilmEngine engine = new FilmEngine(stock, seed, w, h, thumb, tw, th);
+            Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+
+            // 64 satırlık bantlar, PARTS parçaya bölünüp paralel işlenir
+            for (int y = 0; y < h; y += BAND) {
+                int rows = Math.min(BAND, h - y);
+                int[] band = new int[w * rows];
+                src.getPixels(band, 0, w, 0, y, w, rows);
+                WhiteBalance.apply(band, 0, w * rows, gains);
+
+                CountDownLatch latch = new CountDownLatch(PARTS);
+                for (int p = 0; p < PARTS; p++) {
+                    final int from = rows * p / PARTS;
+                    final int to = rows * (p + 1) / PARTS;
+                    pool.execute(() -> {
+                        int[] line = new int[w];
+                        for (int r = from; r < to; r++) {
+                            System.arraycopy(band, r * w, line, 0, w);
+                            engine.processRow(y + r, line, line);
+                            System.arraycopy(line, 0, band, r * w, w);
+                        }
+                        latch.countDown();
+                    });
+                }
+                latch.await();
+                out.setPixels(band, 0, w, 0, y, w, rows);
+                progress.onProgress(y + rows, h);
+            }
+            return out;
+        } finally {
+            pool.shutdown();
+            if (lock != null) lock.release();
+        }
+    }
+
+    private interface Progress { void onProgress(int done, int total); }
+}
