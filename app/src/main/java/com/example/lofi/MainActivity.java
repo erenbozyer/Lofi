@@ -1,109 +1,131 @@
 package com.example.lofi;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.Context;
-import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.net.Uri;
+import android.hardware.Camera;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import com.example.lofi.engine.FilmStock;
 import com.example.lofi.engine.FilmLibrary;
-import com.example.lofi.engine.Lut3D;
 
-import java.io.File;
 import java.io.FileOutputStream;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-/** 515 film tarifini (451 XMP + 64 LUT) deneyebileceğiniz demo. */
+/** Kamera -> rulo -> laboratuvar -> galeri akışı. */
 public class MainActivity extends Activity {
 
-    private static final int REQ_LUT = 1001;
+    private static final int REQ_CAMERA = 7;
 
-    private ImageView image;
+    private Camera camera;
+    private SurfaceView preview;
     private TextView info;
-    private Bitmap source;
+    private TextView counter;
+    private RollStore store;
+    private Roll roll;
     private FilmLibrary library;
-    private List<FilmLibrary.Entry> entries = new ArrayList<>();
-    private FilmLibrary.Entry current;
+    private FilmLibrary.Entry recipe;
+    private final ExecutorService saver = Executors.newSingleThreadExecutor();
     private boolean busy;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        store = new RollStore(this);
 
-        int pad = 24;
+        int pad = 16;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.rgb(21, 17, 14));
-        root.setGravity(Gravity.CENTER_HORIZONTAL);
         root.setPadding(pad, pad, pad, pad);
-
-        TextView title = new TextView(this);
-        title.setText("Lofi — Film Engine");
-        title.setTextColor(Color.rgb(242, 230, 208));
-        title.setTextSize(22f);
-        title.setGravity(Gravity.CENTER);
-        root.addView(title);
 
         info = new TextView(this);
         info.setTextColor(Color.rgb(232, 100, 42));
-        info.setTextSize(15f);
+        info.setTextSize(14f);
         info.setGravity(Gravity.CENTER);
+        info.setText("Lofi başlıyor…");
         root.addView(info);
 
-        image = new ImageView(this);
-        image.setAdjustViewBounds(true);
-        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        root.addView(image, new LinearLayout.LayoutParams(
+        FrameLayout frame = new FrameLayout(this);
+        preview = new SurfaceView(this);
+        preview.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder h) { openCamera(); }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) { }
+            @Override public void surfaceDestroyed(SurfaceHolder h) { releaseCamera(); }
+        });
+        frame.addView(preview, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        counter = new TextView(this);
+        counter.setTextColor(Color.WHITE);
+        counter.setTextSize(30f);
+        counter.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        counter.setPadding(0, 24, 0, 0);
+        frame.addView(counter, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(frame, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.CENTER);
 
-        Button pick = new Button(this);
-        pick.setText("Film seç");
-        pick.setOnClickListener(v -> showFilmPicker());
-        buttons.addView(pick);
+        Button shutter = new Button(this);
+        shutter.setText("● ÇEK");
+        shutter.setOnClickListener(v -> shoot());
+        buttons.addView(shutter);
 
-        Button load = new Button(this);
-        load.setText(".cube yükle");
-        load.setOnClickListener(v -> openFilePicker());
-        buttons.addView(load);
+        Button film = new Button(this);
+        film.setText("Film");
+        film.setOnClickListener(v -> showFilmPicker());
+        buttons.addView(film);
+
+        Button gallery = new Button(this);
+        gallery.setText("Galerii");
+        gallery.setOnClickListener(v -> showGallery());
+        buttons.addView(gallery);
         root.addView(buttons);
 
         setContentView(root);
 
-        source = makeTestImage(480, 320);
-        image.setImageBitmap(source);
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
 
         new Thread(() -> {
             try {
                 FilmLibrary lib = FilmLibrary.load(getApplicationContext());
                 runOnUiThread(() -> {
                     library = lib;
-                    entries = lib.entries();
-                    info.setText("Katalog: " + entries.size() + " film yüklendi");
-                    FilmLibrary.Entry def = null;
-                    for (FilmLibrary.Entry e : entries) {
-                        if (e.name.contains("Portra 400")) { def = e; break; }
-                    }
-                    apply(def != null ? def : (entries.isEmpty() ? null : entries.get(0)));
+                    FilmLibrary.Entry def = lib.findByName("Kodak Portra 400");
+                    if (def == null && !lib.entries().isEmpty()) def = lib.entries().get(0);
+                    recipe = def;
+                    roll = store.loadOrCreate(
+                            def == null ? "Film" : def.name,
+                            def == null ? "XMP" : def.source,
+                            def == null ? "" : (def.lutAsset != null ? def.lutAsset :
+                                    (def.lutFile != null ? def.lutFile.getAbsolutePath() : "")),
+                            def != null && def.isLut());
+                    updateInfo();
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> info.setText("Katalog hatası: " + e.getMessage()));
@@ -111,121 +133,175 @@ public class MainActivity extends Activity {
         }, "catalog").start();
     }
 
-    private void apply(FilmLibrary.Entry entry) {
-        if (entry == null || busy) return;
-        current = entry;
-        busy = true;
-        info.setText("Yıkanıyor: " + entry.name);
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] granted) {
+        super.onRequestPermissionsResult(req, perms, granted);
+        if (req == REQ_CAMERA && granted.length > 0 && granted[0] == PackageManager.PERMISSION_GRANTED)
+            openCamera();
+    }
 
-        final FilmLibrary.Entry e = entry;
-        new Thread(() -> {
-            try {
-                Lut3D lut = e.isLut() ? Lut3D.parse(library.readLut(e)) : null;
-                FilmStock stock = e.isLut() ? FilmStock.NEUTRAL : e.stock;
-                long seed = e.name.hashCode() * 1000003L;
-                runOnUiThread(() -> Developer.develop(this, source, stock, seed, lut,
-                        new Developer.Listener() {
-                            @Override public void onProgress(int done, int total) {
-                                info.setText("Yıkanıyor: " + e.name + "  %" + (done * 100 / total));
-                            }
-                            @Override public void onResult(Bitmap result) {
-                                busy = false;
-                                image.setImageBitmap(result);
-                                info.setText(e.name + "  ·  " + e.source);
-                            }
-                            @Override public void onError(Exception ex) {
-                                busy = false;
-                                info.setText("Hata: " + ex.getMessage());
-                            }
-                        }));
-            } catch (Exception ex) {
-                runOnUiThread(() -> { busy = false; info.setText("LUT hatası: " + ex.getMessage()); });
+    private void openCamera() {
+        if (camera != null) return;
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
+        try {
+            camera = Camera.open();
+            Camera.Parameters p = camera.getParameters();
+
+            Camera.Size best = null;
+            for (Camera.Size s : p.getSupportedPictureSizes()) {
+                long pixels = (long) s.width * s.height;
+                if (pixels <= 12000000L && (best == null || pixels > (long) best.width * best.height))
+                    best = s;
             }
-        }, "lut-load").start();
+            if (best != null) p.setPictureSize(best.width, best.height);
+            p.setJpegQuality(95);
+
+            int rotation = getWindowManager().getDefaultDisplay().getRotation() * 90;
+            Camera.CameraInfo ci = new Camera.CameraInfo();
+            Camera.getCameraInfo(Camera.CameraInfo.CAMERA_FACING_BACK, ci);
+            int degrees = (ci.orientation - rotation + 360) % 360;
+            camera.setDisplayOrientation(degrees);
+            p.setRotation(degrees);
+            try { camera.setParameters(p); } catch (RuntimeException ignored) { }
+
+            camera.setPreviewDisplay(preview.getHolder());
+            camera.startPreview();
+        } catch (Exception e) {
+            info.setText("Kamera açılamadı: " + e.getMessage());
+            camera = null;
+        }
+    }
+
+    private void releaseCamera() {
+        if (camera != null) {
+            try { camera.stopPreview(); } catch (Exception ignored) { }
+            camera.release();
+            camera = null;
+        }
+    }
+
+    @Override protected void onPause() { super.onPause(); releaseCamera(); }
+    @Override protected void onResume() {
+        super.onResume();
+        if (camera == null && preview != null && preview.getHolder().getSurface() != null) openCamera();
+    }
+
+    private void shoot() {
+        if (camera == null || roll == null || busy || roll.isFull()) {
+            if (roll != null && roll.isFull()) info.setText("Rulo doldu — yıkanıyor");
+            return;
+        }
+        busy = true;
+        try {
+            camera.takePicture(null, null, (data, cam) -> {
+                saver.execute(() -> {
+                    try {
+                        FileOutputStream out = new FileOutputStream(store.frameFile(roll, roll.shots));
+                        out.write(data);
+                        out.close();
+                    } catch (Exception e) {
+                        runOnUiThread(() -> info.setText("Kare kaydedilemedi: " + e.getMessage()));
+                    }
+                    runOnUiThread(() -> {
+                        roll.shots++;
+                        store.save(roll);
+                        updateInfo();
+                        if (roll.isFull()) startLab();
+                        else {
+                            busy = false;
+                            try { camera.startPreview(); } catch (Exception ignored) { }
+                        }
+                    });
+                });
+            });
+        } catch (Exception e) {
+            busy = false;
+            info.setText("Çekim hatası: " + e.getMessage());
+        }
+    }
+
+    private void updateInfo() {
+        if (roll == null) return;
+        counter.setText(roll.shots + " / " + roll.total);
+        String state = "loading".equals(roll.state) ? "Ruloda"
+                : "in_lab".equals(roll.state) ? "Yıkanıyor" : "Hazır";
+        info.setText(roll.recipeName + "  ·  " + state + "  ·  " + roll.developed + " baskı");
+    }
+
+    private void startLab() {
+        info.setText("Rulo laboratuvara gönderildi…");
+        LabProcessor.develop(this, roll, library, new LabProcessor.Listener() {
+            @Override public void onProgress(int done, int total) {
+                info.setText("Yıkanıyor: " + done + " / " + total);
+                updateInfo();
+            }
+            @Override public void onDone(Roll r) {
+                busy = false;
+                updateInfo();
+                Toast.makeText(MainActivity.this, "Rulo hazır — galeriye bak", Toast.LENGTH_SHORT).show();
+                roll = null; // bir sonraki çekim yeni rulo açar
+                try { camera.startPreview(); } catch (Exception ignored) { }
+            }
+            @Override public void onError(Exception e) {
+                busy = false;
+                info.setText("Lab hatası: " + e.getMessage());
+            }
+        });
     }
 
     private void showFilmPicker() {
-        if (library == null || entries.isEmpty()) return;
-        String[] names = new String[entries.size()];
-        for (int i = 0; i < entries.size(); i++) {
-            names[i] = entries.get(i).name + "  [" + entries.get(i).source + "]";
-        }
+        if (library == null || library.entries().isEmpty()) return;
+        final List<FilmLibrary.Entry> list = library.entries();
+        String[] names = new String[list.size()];
+        for (int i = 0; i < list.size(); i++)
+            names[i] = list.get(i).name + "  [" + list.get(i).source + "]";
         AlertDialog.Builder b = new AlertDialog.Builder(this);
-        b.setTitle("Film seç (" + entries.size() + ")");
-        ListView list = new ListView(this);
-        list.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, names));
-        list.setOnItemClickListener((parent, view, pos, id) -> apply(entries.get(pos)));
-        b.setView(list);
+        b.setTitle("Film seç (" + list.size() + ")");
+        ListView lv = new ListView(this);
+        lv.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, names));
+        lv.setOnItemClickListener((p, v, pos, id) -> {
+            FilmLibrary.Entry e = list.get(pos);
+            recipe = e;
+            String lutPath = e.lutAsset != null ? e.lutAsset
+                    : (e.lutFile != null ? e.lutFile.getAbsolutePath() : "");
+            roll = store.loadOrCreate(e.name, e.source, lutPath, e.isLut());
+            updateInfo();
+            Toast.makeText(this, "Film: " + e.name, Toast.LENGTH_SHORT).show();
+        });
+        b.setView(lv);
         b.setNegativeButton("Kapat", null);
         b.show();
     }
 
-    private void openFilePicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        startActivityForResult(intent, REQ_LUT);
-    }
-
-    @Override
-    protected void onActivityResult(int req, int res, Intent data) {
-        super.onActivityResult(req, res, data);
-        if (req != REQ_LUT || res != RESULT_OK || data == null || data.getData() == null) return;
-        Uri uri = data.getData();
-        try {
-            File dir = new File(getFilesDir(), "imported-luts");
-            if (!dir.exists()) dir.mkdirs();
-            File dest = new File(dir, System.currentTimeMillis() + ".cube");
-            InputStream in = getContentResolver().openInputStream(uri);
-            if (in == null) return;
-            FileOutputStream out = new FileOutputStream(dest);
-            byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            in.close(); out.close();
-
-            FilmLibrary lib = FilmLibrary.load(getApplicationContext());
-            library = lib;
-            entries = lib.entries();
-            Toast.makeText(this, "LUT yüklendi: " + dest.getName(), Toast.LENGTH_SHORT).show();
-            for (FilmLibrary.Entry e : entries) {
-                if (dest.equals(e.lutFile)) { apply(e); break; }
-            }
-        } catch (Exception e) {
-            Toast.makeText(this, "Yükleme hatası: " + e.getMessage(), Toast.LENGTH_LONG).show();
-        }
-    }
-
-    /** Kamera olmadan efekti görmek için sentetik test görüntüsü. */
-    private static Bitmap makeTestImage(int w, int h) {
-        int[] px = new int[w * h];
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                float t = y / (float) h;
-                int r = (int) (40 + 180 * t);
-                int g = (int) (70 + 120 * (1f - t));
-                int b = (int) (120 + 100 * t);
-
-                int bar = x / 80;
-                if (y > h * 0.72f) {
-                    int[] bars = {0xE8C9A0, 0x3C7A5A, 0xD05A3A, 0x2A2E4A, 0xF2E6D0, 0x6A4A2A};
-                    int c = bars[Math.min(bar, bars.length - 1)];
-                    r = (r + ((c >> 16) & 255)) / 2;
-                    g = (g + ((c >> 8) & 255)) / 2;
-                    b = (b + (c & 255)) / 2;
-                }
-                px[y * w + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+    private void showGallery() {
+        final List<String> paths = new ArrayList<>();
+        final List<String> labels = new ArrayList<>();
+        for (Roll r : store.list()) {
+            for (int i = 0; i < r.prints.size(); i++) {
+                paths.add(r.prints.get(i));
+                labels.add(r.recipeName + "  #" + (i + 1) + "  (" + r.id + ")");
             }
         }
-        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        bmp.setPixels(px, 0, w, 0, 0, w, h);
-
-        Canvas c = new Canvas(bmp);
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        p.setColor(0xFFFFF2C0);
-        c.drawCircle(w * 0.78f, h * 0.24f, 34f, p);
-        p.setColor(0xAAFFD080);
-        c.drawCircle(w * 0.78f, h * 0.24f, 58f, p);
-        return bmp;
+        if (paths.isEmpty()) {
+            Toast.makeText(this, "Henüz baskı yok", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("Baskılar (" + paths.size() + ")");
+        ListView lv = new ListView(this);
+        lv.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, labels));
+        lv.setOnItemClickListener((p, v, pos, id) -> {
+            Bitmap bmp = BitmapFactory.decodeFile(paths.get(pos));
+            if (bmp == null) return;
+            ImageView iv = new ImageView(this);
+            iv.setImageBitmap(bmp);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            new AlertDialog.Builder(this).setTitle(labels.get(pos)).setView(iv)
+                    .setPositiveButton("Kapat", null).show();
+        });
+        b.setView(lv);
+        b.setNegativeButton("Kapat", null);
+        b.show();
     }
 }

@@ -99,6 +99,23 @@ public final class FilmLibrary {
         throw new IOException("Bu kayıt LUT değil");
     }
 
+    /** roll.json içinde saklanan yoldan LUT okur (asset veya mutlak dosya). */
+    public byte[] readLutByPath(String path) throws IOException {
+        if (path == null) throw new IOException("LUT yolu yok");
+        if (path.startsWith("luts/")) return readAssetBytes(assets, path);
+        File f = new File(path);
+        if (!f.isFile()) throw new IOException("LUT bulunamadı: " + path);
+        FileInputStream in = new FileInputStream(f);
+        try { return readAll(in); } finally { in.close(); }
+    }
+
+    /** Tarif adına göre kayıt bulur. */
+    public Entry findByName(String name) {
+        if (name == null) return null;
+        for (Entry e : entries) if (name.equals(e.name)) return e;
+        return null;
+    }
+
     private static String readAsset(AssetManager am, String path) throws IOException {
         return new String(readAssetBytes(am, path), "UTF-8");
     }

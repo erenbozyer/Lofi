@@ -56,6 +56,12 @@ public final class Developer {
         }, "lab").start();
     }
 
+    /** Senkron sürüm (lab kuyruğundan çağrılır). */
+    public static Bitmap developSync(Context ctx, Bitmap src, FilmStock stock, long seed, Lut3D lut)
+            throws InterruptedException {
+        return process(ctx.getApplicationContext(), src, stock, seed, lut, (done, total) -> { });
+    }
+
     private static Bitmap process(Context ctx, Bitmap src, FilmStock stock, long seed, Lut3D lut,
                                   Progress progress) throws InterruptedException {
         PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
