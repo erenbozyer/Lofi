@@ -1,6 +1,7 @@
 package com.example.lofi;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
@@ -35,7 +36,7 @@ public final class Roll {
 
     public boolean isFull() { return shots >= total; }
 
-    public JSONObject toJson() {
+    public JSONObject toJson() throws JSONException {
         JSONObject o = new JSONObject();
         o.put("id", id);
         o.put("recipeName", recipeName);
