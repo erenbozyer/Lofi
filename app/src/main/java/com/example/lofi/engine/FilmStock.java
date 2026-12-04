@@ -78,8 +78,26 @@ public final class FilmStock {
     private static float[][] noHue() {
         return new float[][]{{1f, 0f, 0f}, {0f, 1f, 0f}, {0f, 0f, 1f}};
     }
-    private static float[][] hue(float r, float g, float b) {
-        return new float[][]{{r, g, b}, {b, r, g}, {g, b, r}};
+
+    /**
+     * Gerçek bir hue-rotasyon matrisi: her satırın toplamı 1'dir,
+     * yani parlaklık korunur, sadece renk tonu döner.
+     * (Önceki sürümde satır toplamı ~3 olduğu için görüntü beyaza kırpılıyordu.)
+     */
+    private static float[][] hue(float degrees) {
+        double a = Math.toRadians(degrees);
+        float c = (float) Math.cos(a);
+        float s = (float) Math.sin(a);
+        float t = (1f - c) / 3f;
+        float k = s / (float) Math.sqrt(3.0);
+        float diag = t + c;
+        float minus = t - k;
+        float plus = t + k;
+        return new float[][]{
+            {diag, minus, plus},
+            {plus, diag, minus},
+            {minus, plus, diag}
+        };
     }
     private static int[] shadow(int r, int g, int b) { return new int[]{r, g, b}; }
 
@@ -92,12 +110,12 @@ public final class FilmStock {
         new FilmStock("sunny200", "Sunny 200", "Golden · nostalgic", 200, false,
             92, 0.35f, 10f, 2f, 22f, 12f, 10f, 10f, 14f, 1.3f, 0.2f,
             28f, 22f, 24f, 22f, -4f, shadow(38, 28, 18),
-            sep(1.05f, 1f, 0.93f), hue(1.02f, 0.99f, 0.99f), Rolloff.BRIGHT, Curve.CREAMY),
+            sep(1.05f, 1f, 0.93f), hue(8f), Rolloff.BRIGHT, Curve.CREAMY),
 
         new FilmStock("tungsten800", "Tungsten 800", "Cool night · red glow", 800, false,
             96, 0.2f, 16f, 8f, 8f, 4f, 8f, 14f, 36f, 1.6f, 0.35f,
             48f, 36f, 30f, -26f, 10f, shadow(20, 16, 30),
-            sep(1.06f, 0.98f, 1.02f), hue(1.03f, 1f, 0.97f), Rolloff.GLOW, Curve.PUNCHY),
+            sep(1.06f, 0.98f, 1.02f), hue(-12f), Rolloff.GLOW, Curve.PUNCHY),
 
         new FilmStock("mono400", "Mono 400", "Classic B&W · grain", 400, true,
             94, 0f, 18f, 6f, 6f, 0f, 0f, 20f, 40f, 1.5f, 0f,
@@ -107,22 +125,22 @@ public final class FilmStock {
         new FilmStock("vivid100", "Vivid 100", "Saturated · deep blue", 100, false,
             90, -0.2f, 20f, 0f, 4f, 28f, 20f, 16f, 10f, 1f, 0.1f,
             10f, 12f, 16f, -6f, -6f, shadow(12, 18, 30),
-            sep(1.04f, 1f, 1.02f), hue(1.01f, 0.99f, 1.02f), Rolloff.AIRY, Curve.CRISP),
+            sep(1.04f, 1f, 1.02f), hue(16f), Rolloff.AIRY, Curve.CRISP),
 
         new FilmStock("chrome64", "Chrome 64", "Rich reds · slide", 64, false,
             94, 0.1f, 26f, 0f, 2f, 18f, 12f, 24f, 12f, 1.1f, 0.2f,
             16f, 14f, 18f, 8f, -2f, shadow(16, 12, 14),
-            sep(1.07f, 1f, 0.95f), hue(1.04f, 0.98f, 0.98f), Rolloff.BRIGHT, Curve.PUNCHY),
+            sep(1.07f, 1f, 0.95f), hue(-8f), Rolloff.BRIGHT, Curve.PUNCHY),
 
         new FilmStock("street400", "Street 400", "Green shadows · grit", 400, false,
             96, -0.1f, 24f, 10f, 10f, 8f, 6f, 28f, 44f, 1.8f, 0.3f,
             18f, 10f, 32f, -4f, -8f, shadow(16, 30, 18),
-            sep(0.98f, 1.04f, 0.98f), hue(0.98f, 1.02f, 1f), Rolloff.NEUTRAL, Curve.HARD),
+            sep(0.98f, 1.04f, 0.98f), hue(10f), Rolloff.NEUTRAL, Curve.HARD),
 
         new FilmStock("pastel400", "Pastel 400", "Airy · mint & cyan", 400, false,
             86, 0.25f, -10f, 14f, 30f, -6f, 6f, -20f, 12f, 1.2f, 0.15f,
             16f, 20f, 14f, 4f, 8f, shadow(46, 48, 46),
-            sep(0.98f, 1.02f, 1.04f), hue(0.99f, 1f, 1.02f), Rolloff.PASTEL, Curve.MUTED)
+            sep(0.98f, 1.02f, 1.04f), hue(-6f), Rolloff.PASTEL, Curve.MUTED)
     };
 
     /** Lite sürümünde açık olan dört stok. */
