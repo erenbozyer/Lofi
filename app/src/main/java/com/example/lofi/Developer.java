@@ -9,6 +9,7 @@ import android.util.Log;
 
 import com.example.lofi.engine.FilmEngine;
 import com.example.lofi.engine.FilmStock;
+import com.example.lofi.engine.Lut3D;
 import com.example.lofi.engine.WhiteBalance;
 
 import java.util.concurrent.CountDownLatch;
@@ -35,11 +36,17 @@ public final class Developer {
 
     /** Arkaplanda başlatır; geri çağrılar ana iş parçacığında gelir. */
     public static void develop(Context context, Bitmap src, FilmStock stock, long seed, Listener listener) {
+        develop(context, src, stock, seed, null, listener);
+    }
+
+    /** 3B LUT ile birlikte uygular. */
+    public static void develop(Context context, Bitmap src, FilmStock stock, long seed,
+                               Lut3D lut, Listener listener) {
         final Context app = context.getApplicationContext();
         final Handler ui = new Handler(Looper.getMainLooper());
         new Thread(() -> {
             try {
-                Bitmap result = process(app, src, stock, seed,
+                Bitmap result = process(app, src, stock, seed, lut,
                         (done, total) -> ui.post(() -> listener.onProgress(done, total)));
                 ui.post(() -> listener.onResult(result));
             } catch (Exception e) {
@@ -49,7 +56,7 @@ public final class Developer {
         }, "lab").start();
     }
 
-    private static Bitmap process(Context ctx, Bitmap src, FilmStock stock, long seed,
+    private static Bitmap process(Context ctx, Bitmap src, FilmStock stock, long seed, Lut3D lut,
                                   Progress progress) throws InterruptedException {
         PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
         PowerManager.WakeLock lock = pm == null ? null : pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Lofi:lab");
@@ -72,6 +79,7 @@ public final class Developer {
             WhiteBalance.apply(thumb, 0, thumb.length, gains);
 
             FilmEngine engine = new FilmEngine(stock, seed, w, h, thumb, tw, th);
+            if (lut != null) engine.setLut3D(lut);
             Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
 
             // 64 satırlık bantlar, PARTS parçaya bölünüp paralel işlenir

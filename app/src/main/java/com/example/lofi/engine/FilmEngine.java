@@ -97,6 +97,12 @@ public final class FilmEngine {
     private final int gw, gh;
     private final float[] halMap, bloomR, bloomG, bloomB;
 
+    /** İsteğe bağlı 3B LUT: renk aşamasından sonra, gren/halation'dan önce uygulanır. */
+    private volatile Lut3D lut3d;
+
+    public void setLut3D(Lut3D lut) { this.lut3d = lut; }
+    public Lut3D getLut3D() { return lut3d; }
+
     /**
      * @param stock  film stok
      * @param seedLong kare tohumu (roll id + frame)
@@ -241,6 +247,7 @@ public final class FilmEngine {
         float midY = mh * ny - 0.5f;
         float lowY = gh * ny - 0.5f;
         float sy = (ny - 0.5f) * 2f;
+        float[] lutOut = lut3d == null ? null : new float[3];
 
         for (int x = 0; x < width; x++) {
             int p = src[x];
@@ -278,6 +285,14 @@ public final class FilmEngine {
                     float nb = h[2][0] * r + h[2][1] * g + h[2][2] * b;
                     r = nr; g = ng; b = nb;
                 }
+            }
+
+            // İsteğe bağlı 3B LUT (renk dönüşümü)
+            if (lut3d != null) {
+                lut3d.sample(clamp01(r), clamp01(g), clamp01(b), lutOut);
+                r = lutOut[0];
+                g = lutOut[1];
+                b = lutOut[2];
             }
 
             // Fade

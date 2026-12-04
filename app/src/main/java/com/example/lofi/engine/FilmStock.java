@@ -1,5 +1,8 @@
 package com.example.lofi.engine;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 /**
  * Bir film stokunun efekt parametreleri.
  * Değerler, referans uygulamanin FilmEngine/FilmStock siniflarinin
@@ -8,7 +11,7 @@ package com.example.lofi.engine;
 public final class FilmStock {
 
     public enum Rolloff { SOFT, WARM, NEUTRAL, AIRY, BRIGHT, GLOW, PASTEL }
-    public enum Curve { SOFT, CREAMY, CLEAN, CRISP, PUNCHY, HARD, MUTED, NOIR }
+    public enum Curve { SOFT, CREAMY, CLEAN, CRISP, PUNCHY, HARD, MUTED, NOIR, FLAT }
 
     public final String id;
     public final String name;
@@ -146,8 +149,60 @@ public final class FilmStock {
     /** Lite sürümünde açık olan dört stok. */
     public static final FilmStock[] LITE = {ALL[0], ALL[1], ALL[2], ALL[3]};
 
+    /** Saf 3B LUT uygulamak için nötr taban (efekt katmanları kapalı). */
+    public static final FilmStock NEUTRAL = new FilmStock(
+            "neutral", "Neutral", "3B LUT tabanı", 400, false,
+            100, 0, 0, 0, 0, 0, 0, 0, 0, 1.2f, 0, 0, 0, 0, 0, 0,
+            shadow(0, 0, 0), sep(1f, 1f, 1f), noHue(), Rolloff.NEUTRAL, Curve.FLAT);
+
     public static FilmStock byId(String id) {
         for (FilmStock s : ALL) if (s.id.equals(id)) return s;
         return ALL[0];
+    }
+
+    /** XMP'den üretilmiş JSON katalog kaydından FilmStock oluşturur. */
+    public static FilmStock fromJson(JSONObject o) {
+        JSONArray sh = o.optJSONArray("shadowTone");
+        int[] shadow = sh == null ? new int[]{20, 20, 20}
+                : new int[]{sh.optInt(0, 20), sh.optInt(1, 20), sh.optInt(2, 20)};
+        JSONArray cs = o.optJSONArray("colorSep");
+        float[] sep = cs == null ? new float[]{1f, 1f, 1f}
+                : new float[]{(float) cs.optDouble(0, 1), (float) cs.optDouble(1, 1), (float) cs.optDouble(2, 1)};
+        float[][] hue = noHue();
+
+        Rolloff rolloff = parseRolloff(o.optString("rolloff", "NEUTRAL"));
+        Curve curve = parseCurve(o.optString("curve", "CREAMY"));
+
+        return new FilmStock(
+                o.optString("id", "preset"),
+                o.optString("name", "Preset"),
+                o.optString("description", ""),
+                o.optInt("iso", 400),
+                o.optBoolean("mono", false),
+                (float) o.optDouble("strength", 100),
+                (float) o.optDouble("exposureEv", 0),
+                (float) o.optDouble("contrast", 0),
+                (float) o.optDouble("blackLift", 0),
+                (float) o.optDouble("fade", 0),
+                (float) o.optDouble("sat", 0),
+                (float) o.optDouble("vib", 0),
+                (float) o.optDouble("sharp", 0),
+                (float) o.optDouble("grain", 0),
+                (float) o.optDouble("grainSize", 1.2),
+                (float) o.optDouble("grainChroma", 0.1),
+                (float) o.optDouble("halation", 10),
+                (float) o.optDouble("bloom", 0),
+                (float) o.optDouble("vignette", 12),
+                (float) o.optDouble("temp", 0),
+                (float) o.optDouble("tint", 0),
+                shadow, sep, hue, rolloff, curve);
+    }
+
+    private static Rolloff parseRolloff(String s) {
+        try { return Rolloff.valueOf(s); } catch (Exception e) { return Rolloff.NEUTRAL; }
+    }
+
+    private static Curve parseCurve(String s) {
+        try { return Curve.valueOf(s); } catch (Exception e) { return Curve.CREAMY; }
     }
 }

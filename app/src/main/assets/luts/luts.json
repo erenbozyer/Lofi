@@ -1,0 +1,453 @@
+{
+ "count": 64,
+ "luts": [
+  {
+   "id": "airy-cream",
+   "name": "Airy Cream",
+   "file": "airy-cream.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "airy-day",
+   "name": "Airy Day",
+   "file": "airy-day.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "airy-mist",
+   "name": "Airy Mist",
+   "file": "airy-mist.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "bw-bleach",
+   "name": "Bw Bleach",
+   "file": "bw-bleach.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "bw-red",
+   "name": "Bw Red",
+   "file": "bw-red.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "bw-silver",
+   "name": "Bw Silver",
+   "file": "bw-silver.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "cinema-709",
+   "name": "Cinema 709",
+   "file": "cinema-709.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "cinema-blue",
+   "name": "Cinema Blue",
+   "file": "cinema-blue.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "cinema-noir",
+   "name": "Cinema Noir",
+   "file": "cinema-noir.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "cinema-teal",
+   "name": "Cinema Teal",
+   "file": "cinema-teal.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "cool-shade",
+   "name": "Cool Shade",
+   "file": "cool-shade.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "faded-matte",
+   "name": "Faded Matte",
+   "file": "faded-matte.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "film-bleach",
+   "name": "Film Bleach",
+   "file": "film-bleach.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "film-classic",
+   "name": "Film Classic",
+   "file": "film-classic.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "film-cream",
+   "name": "Film Cream",
+   "file": "film-cream.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "film-doc",
+   "name": "Film Doc",
+   "file": "film-doc.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "film-eter",
+   "name": "Film Eter",
+   "file": "film-eter.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "film-green-neg",
+   "name": "Film Green Neg",
+   "file": "film-green-neg.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "film-neg-hi",
+   "name": "Film Neg Hi",
+   "file": "film-neg-hi.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "film-tungsten",
+   "name": "Film Tungsten",
+   "file": "film-tungsten.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "fuji-acros-100",
+   "name": "Fuji Acros 100",
+   "file": "fuji-acros-100.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "fuji-astia-100f",
+   "name": "Fuji Astia 100F",
+   "file": "fuji-astia-100f.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "fuji-classic-chrome",
+   "name": "Fuji Classic Chrome",
+   "file": "fuji-classic-chrome.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "fuji-pro400h",
+   "name": "Fuji Pro400H",
+   "file": "fuji-pro400h.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "fuji-provia-100f",
+   "name": "Fuji Provia 100F",
+   "file": "fuji-provia-100f.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "fuji-velvia-50",
+   "name": "Fuji Velvia 50",
+   "file": "fuji-velvia-50.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "hasselblad-cool",
+   "name": "Hasselblad Cool",
+   "file": "hasselblad-cool.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "hasselblad-cream",
+   "name": "Hasselblad Cream",
+   "file": "hasselblad-cream.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "hasselblad-landscape",
+   "name": "Hasselblad Landscape",
+   "file": "hasselblad-landscape.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "hasselblad-mono",
+   "name": "Hasselblad Mono",
+   "file": "hasselblad-mono.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "hasselblad-natural",
+   "name": "Hasselblad Natural",
+   "file": "hasselblad-natural.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "hasselblad-portrait",
+   "name": "Hasselblad Portrait",
+   "file": "hasselblad-portrait.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "haze-dream",
+   "name": "Haze Dream",
+   "file": "haze-dream.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "kodachrome-64",
+   "name": "Kodachrome 64",
+   "file": "kodachrome-64.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "kodak-ektar-100",
+   "name": "Kodak Ektar 100",
+   "file": "kodak-ektar-100.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "kodak-gold-200",
+   "name": "Kodak Gold 200",
+   "file": "kodak-gold-200.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "kodak-portra-160",
+   "name": "Kodak Portra 160",
+   "file": "kodak-portra-160.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "kodak-portra-400",
+   "name": "Kodak Portra 400",
+   "file": "kodak-portra-400.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "kodak-trix-400",
+   "name": "Kodak Trix 400",
+   "file": "kodak-trix-400.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "leica-ccd",
+   "name": "Leica Ccd",
+   "file": "leica-ccd.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "leica-classic",
+   "name": "Leica Classic",
+   "file": "leica-classic.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "leica-modern",
+   "name": "Leica Modern",
+   "file": "leica-modern.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "leica-mono-contrast",
+   "name": "Leica Mono Contrast",
+   "file": "leica-mono-contrast.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "leica-mono",
+   "name": "Leica Mono",
+   "file": "leica-mono.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "leica-vivid",
+   "name": "Leica Vivid",
+   "file": "leica-vivid.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "mono-classic",
+   "name": "Mono Classic",
+   "file": "mono-classic.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "mono-contrast",
+   "name": "Mono Contrast",
+   "file": "mono-contrast.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "pana-cine-d",
+   "name": "Pana Cine D",
+   "file": "pana-cine-d.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "pana-cine-v",
+   "name": "Pana Cine V",
+   "file": "pana-cine-v.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "pana-l-monochrome-d",
+   "name": "Pana L Monochrome D",
+   "file": "pana-l-monochrome-d.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "pana-l-monochrome",
+   "name": "Pana L Monochrome",
+   "file": "pana-l-monochrome.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "punch",
+   "name": "Punch",
+   "file": "punch.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "ricoh-hi-bw",
+   "name": "Ricoh Hi Bw",
+   "file": "ricoh-hi-bw.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "ricoh-negative",
+   "name": "Ricoh Negative",
+   "file": "ricoh-negative.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "ricoh-positive",
+   "name": "Ricoh Positive",
+   "file": "ricoh-positive.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "ricoh-teal",
+   "name": "Ricoh Teal",
+   "file": "ricoh-teal.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "soft-veil",
+   "name": "Soft Veil",
+   "file": "soft-veil.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "style-dusk",
+   "name": "Style Dusk",
+   "file": "style-dusk.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "style-warmth",
+   "name": "Style Warmth",
+   "file": "style-warmth.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "vintage-70",
+   "name": "Vintage 70",
+   "file": "vintage-70.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "vintage-gold",
+   "name": "Vintage Gold",
+   "file": "vintage-gold.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "vintage-instant",
+   "name": "Vintage Instant",
+   "file": "vintage-instant.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "vintage-mag",
+   "name": "Vintage Mag",
+   "file": "vintage-mag.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  },
+  {
+   "id": "warm-sun",
+   "name": "Warm Sun",
+   "file": "warm-sun.cube",
+   "source": "lut.openanthropic.com",
+   "size": 17
+  }
+ ]
+}

@@ -1,27 +1,46 @@
 package com.example.lofi;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.net.Uri;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.example.lofi.engine.FilmStock;
+import com.example.lofi.engine.FilmLibrary;
+import com.example.lofi.engine.Lut3D;
 
-/** Film motorunun test görüntüsü üzerinde çalıştığını gösteren demo. */
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+/** 515 film tarifini (451 XMP + 64 LUT) deneyebileceğiniz demo. */
 public class MainActivity extends Activity {
+
+    private static final int REQ_LUT = 1001;
 
     private ImageView image;
     private TextView info;
     private Bitmap source;
-    private int filmIndex = 0;
+    private FilmLibrary library;
+    private List<FilmLibrary.Entry> entries = new ArrayList<>();
+    private FilmLibrary.Entry current;
     private boolean busy;
 
     @Override
@@ -54,46 +73,127 @@ public class MainActivity extends Activity {
         root.addView(image, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        Button next = new Button(this);
-        next.setText("Sonraki film");
-        next.setOnClickListener(v -> applyNext());
-        root.addView(next, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button pick = new Button(this);
+        pick.setText("Film seç");
+        pick.setOnClickListener(v -> showFilmPicker());
+        buttons.addView(pick);
+
+        Button load = new Button(this);
+        load.setText(".cube yükle");
+        load.setOnClickListener(v -> openFilePicker());
+        buttons.addView(load);
+        root.addView(buttons);
 
         setContentView(root);
 
         source = makeTestImage(480, 320);
         image.setImageBitmap(source);
-        applyNext();
+
+        new Thread(() -> {
+            try {
+                FilmLibrary lib = FilmLibrary.load(getApplicationContext());
+                runOnUiThread(() -> {
+                    library = lib;
+                    entries = lib.entries();
+                    info.setText("Katalog: " + entries.size() + " film yüklendi");
+                    FilmLibrary.Entry def = null;
+                    for (FilmLibrary.Entry e : entries) {
+                        if (e.name.contains("Portra 400")) { def = e; break; }
+                    }
+                    apply(def != null ? def : (entries.isEmpty() ? null : entries.get(0)));
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> info.setText("Katalog hatası: " + e.getMessage()));
+            }
+        }, "catalog").start();
     }
 
-    private void applyNext() {
-        if (busy) return;
-        FilmStock stock = FilmStock.LITE[filmIndex % FilmStock.LITE.length];
-        filmIndex++;
+    private void apply(FilmLibrary.Entry entry) {
+        if (entry == null || busy) return;
+        current = entry;
         busy = true;
-        info.setText("Yıkanıyor: " + stock.name + " …");
+        info.setText("Yıkanıyor: " + entry.name);
 
-        long seed = "LofiDemo".hashCode() * 1000003L;
-        Developer.develop(this, source, stock, seed, new Developer.Listener() {
-            @Override
-            public void onProgress(int done, int total) {
-                info.setText("Yıkanıyor: " + stock.name + "  %" + (done * 100 / total));
+        final FilmLibrary.Entry e = entry;
+        new Thread(() -> {
+            try {
+                Lut3D lut = e.isLut() ? Lut3D.parse(library.readLut(e)) : null;
+                FilmStock stock = e.isLut() ? FilmStock.NEUTRAL : e.stock;
+                long seed = e.name.hashCode() * 1000003L;
+                runOnUiThread(() -> Developer.develop(this, source, stock, seed, lut,
+                        new Developer.Listener() {
+                            @Override public void onProgress(int done, int total) {
+                                info.setText("Yıkanıyor: " + e.name + "  %" + (done * 100 / total));
+                            }
+                            @Override public void onResult(Bitmap result) {
+                                busy = false;
+                                image.setImageBitmap(result);
+                                info.setText(e.name + "  ·  " + e.source);
+                            }
+                            @Override public void onError(Exception ex) {
+                                busy = false;
+                                info.setText("Hata: " + ex.getMessage());
+                            }
+                        }));
+            } catch (Exception ex) {
+                runOnUiThread(() -> { busy = false; info.setText("LUT hatası: " + ex.getMessage()); });
             }
+        }, "lut-load").start();
+    }
 
-            @Override
-            public void onResult(Bitmap result) {
-                busy = false;
-                image.setImageBitmap(result);
-                info.setText(stock.name + " · " + stock.description);
-            }
+    private void showFilmPicker() {
+        if (library == null || entries.isEmpty()) return;
+        String[] names = new String[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            names[i] = entries.get(i).name + "  [" + entries.get(i).source + "]";
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("Film seç (" + entries.size() + ")");
+        ListView list = new ListView(this);
+        list.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, names));
+        list.setOnItemClickListener((parent, view, pos, id) -> apply(entries.get(pos)));
+        b.setView(list);
+        b.setNegativeButton("Kapat", null);
+        b.show();
+    }
 
-            @Override
-            public void onError(Exception e) {
-                busy = false;
-                info.setText("Hata: " + e.getMessage());
+    private void openFilePicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQ_LUT);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_LUT || res != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        try {
+            File dir = new File(getFilesDir(), "imported-luts");
+            if (!dir.exists()) dir.mkdirs();
+            File dest = new File(dir, System.currentTimeMillis() + ".cube");
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) return;
+            FileOutputStream out = new FileOutputStream(dest);
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            in.close(); out.close();
+
+            FilmLibrary lib = FilmLibrary.load(getApplicationContext());
+            library = lib;
+            entries = lib.entries();
+            Toast.makeText(this, "LUT yüklendi: " + dest.getName(), Toast.LENGTH_SHORT).show();
+            for (FilmLibrary.Entry e : entries) {
+                if (dest.equals(e.lutFile)) { apply(e); break; }
             }
-        });
+        } catch (Exception e) {
+            Toast.makeText(this, "Yükleme hatası: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     /** Kamera olmadan efekti görmek için sentetik test görüntüsü. */
@@ -106,7 +206,6 @@ public class MainActivity extends Activity {
                 int g = (int) (70 + 120 * (1f - t));
                 int b = (int) (120 + 100 * t);
 
-                // renk şeritleri
                 int bar = x / 80;
                 if (y > h * 0.72f) {
                     int[] bars = {0xE8C9A0, 0x3C7A5A, 0xD05A3A, 0x2A2E4A, 0xF2E6D0, 0x6A4A2A};
@@ -121,7 +220,6 @@ public class MainActivity extends Activity {
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         bmp.setPixels(px, 0, w, 0, 0, w, h);
 
-        // halation / bloom için parlak ışık kaynağı
         Canvas c = new Canvas(bmp);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         p.setColor(0xFFFFF2C0);
