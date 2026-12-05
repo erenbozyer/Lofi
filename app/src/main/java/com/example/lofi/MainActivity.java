@@ -3,21 +3,33 @@ package com.example.lofi;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ContentUris;
+import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
+import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.hardware.Camera;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
+import android.text.TextUtils;
+import android.text.format.DateUtils;
+import android.util.DisplayMetrics;
+import android.util.Log;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.ViewGroup;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -25,283 +37,848 @@ import android.widget.Toast;
 
 import com.example.lofi.engine.FilmLibrary;
 
-import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Locale;
 
-/** Kamera -> rulo -> laboratuvar -> galeri akışı. */
+/**
+ * Lofi film kamerası.
+ *
+ * <p>Her deklanşör basışı, ham JPEG'i {@link ShotProcessor} üzerinden geçirip
+ * orijinal ve efektli kopyayı anında galeriye yazar. Rulo, laboratuvar veya
+ * kare sayacı yoktur; film seçimi yalnızca bir sonraki kareyi etkiler.</p>
+ */
 public class MainActivity extends Activity {
 
-    private static final int REQ_CAMERA = 7;
+    private static final String TAG = "LofiMain";
+    private static final int REQ_PERMISSIONS = 7;
+    private static final String DEFAULT_FILM = "Kodak Portra 400";
+    private static final long SEED_FACTOR = 1000003L;
 
-    private Camera camera;
+    private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+    private volatile Camera camera;
+    private int cameraId = -1;
     private SurfaceView preview;
-    private TextView info;
-    private TextView counter;
-    private RollStore store;
-    private Roll roll;
+    private TextView filmName;
+    private TextView sourceChip;
+    private TextView status;
+    private View shutterButton;
+
     private FilmLibrary library;
     private FilmLibrary.Entry recipe;
-    private final ExecutorService saver = Executors.newSingleThreadExecutor();
     private boolean busy;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        store = new RollStore(this);
 
-        int pad = 16;
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.rgb(21, 17, 14));
-        root.setPadding(pad, pad, pad, pad);
+        Window window = getWindow();
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(c(R.color.lofi_bg));
+        window.getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
 
-        info = new TextView(this);
-        info.setTextColor(Color.rgb(232, 100, 42));
-        info.setTextSize(14f);
-        info.setGravity(Gravity.CENTER);
-        info.setText("Lofi başlıyor…");
-        root.addView(info);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(c(R.color.lofi_bg));
 
-        FrameLayout frame = new FrameLayout(this);
         preview = new SurfaceView(this);
+        preview.setKeepScreenOn(true);
         preview.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder h) { openCamera(); }
-            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) { }
-            @Override public void surfaceDestroyed(SurfaceHolder h) { releaseCamera(); }
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
+                openCamera();
+            }
+
+            @Override
+            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                if (camera != null && !busy) restartPreview();
+            }
+
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) {
+                releaseCamera();
+            }
         });
-        frame.addView(preview, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(preview, new FrameLayout.LayoutParams(MP, MP));
 
-        counter = new TextView(this);
-        counter.setTextColor(Color.WHITE);
-        counter.setTextSize(30f);
-        counter.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        counter.setPadding(0, 24, 0, 0);
-        frame.addView(counter, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        root.addView(frame, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.CENTER);
-
-        Button shutter = new Button(this);
-        shutter.setText("● ÇEK");
-        shutter.setOnClickListener(v -> shoot());
-        buttons.addView(shutter);
-
-        Button film = new Button(this);
-        film.setText("Film");
-        film.setOnClickListener(v -> showFilmPicker());
-        buttons.addView(film);
-
-        Button gallery = new Button(this);
-        gallery.setText("Galerii");
-        gallery.setOnClickListener(v -> showGallery());
-        buttons.addView(gallery);
-        root.addView(buttons);
+        root.addView(buildBottomControls(), bottomParams());
+        root.addView(buildTopBar(), topParams());
 
         setContentView(root);
 
-        if (Build.VERSION.SDK_INT >= 23
-                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+        loadCatalog();
+        requestMissingPermissions();
+    }
 
+    // ------------------------------------------------------------------
+    // Arayüz
+    // ------------------------------------------------------------------
+
+    private View buildTopBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setBackgroundResource(R.drawable.bg_top_bar);
+        bar.setPadding(dp(20), dp(18), dp(20), dp(16));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+
+        TextView label = text(getString(R.string.film_label), 10,
+                c(R.color.lofi_amber), medium());
+        label.setLetterSpacing(0.18f);
+        names.addView(label);
+
+        filmName = text(getString(R.string.film_loading), 20,
+                c(R.color.lofi_cream), medium());
+        filmName.setMaxLines(2);
+        filmName.setEllipsize(TextUtils.TruncateAt.END);
+        names.addView(filmName);
+
+        row.addView(names, new LinearLayout.LayoutParams(0, WC, 1f));
+
+        sourceChip = text(getString(R.string.source_unknown), 10,
+                c(R.color.lofi_amber), medium());
+        sourceChip.setBackgroundResource(R.drawable.bg_chip);
+        sourceChip.setPadding(dp(11), dp(5), dp(11), dp(5));
+        sourceChip.setLetterSpacing(0.12f);
+        LinearLayout.LayoutParams chipLp =
+                new LinearLayout.LayoutParams(WC, WC);
+        chipLp.leftMargin = dp(12);
+        row.addView(sourceChip, chipLp);
+
+        bar.addView(row, new LinearLayout.LayoutParams(MP, WC));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(c(R.color.lofi_outline));
+        LinearLayout.LayoutParams dividerLp =
+                new LinearLayout.LayoutParams(MP, dp(1));
+        dividerLp.topMargin = dp(14);
+        dividerLp.bottomMargin = dp(12);
+        bar.addView(divider, dividerLp);
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        View dot = new View(this);
+        dot.setBackgroundResource(R.drawable.bg_dot);
+        statusRow.addView(dot, new LinearLayout.LayoutParams(dp(6), dp(6)));
+
+        status = text(getString(R.string.status_loading), 13,
+                c(R.color.lofi_text_secondary), null);
+        status.setMaxLines(2);
+        status.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams statusLp =
+                new LinearLayout.LayoutParams(0, WC, 1f);
+        statusLp.leftMargin = dp(9);
+        statusRow.addView(status, statusLp);
+
+        bar.addView(statusRow, new LinearLayout.LayoutParams(MP, WC));
+        return bar;
+    }
+
+    private View buildBottomControls() {
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.VERTICAL);
+        bottom.setGravity(Gravity.CENTER_HORIZONTAL);
+        bottom.setBackgroundResource(R.drawable.bg_bottom_scrim);
+        bottom.setPadding(dp(24), dp(54), dp(24), dp(26));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView filmButton = pill(getString(R.string.film_button), true);
+        filmButton.setOnClickListener(v -> showFilmPicker());
+        LinearLayout.LayoutParams filmLp =
+                new LinearLayout.LayoutParams(0, dp(48), 1f);
+        filmLp.rightMargin = dp(14);
+        row.addView(filmButton, filmLp);
+
+        FrameLayout shutter = new FrameLayout(this);
+        shutter.setBackgroundResource(R.drawable.bg_shutter_ring);
+        shutter.setClickable(true);
+        shutter.setFocusable(true);
+        shutter.setContentDescription(getString(R.string.shutter_description));
+        shutter.setOnClickListener(v -> shoot());
+        shutter.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(90).start();
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        });
+
+        View inner = new View(this);
+        inner.setBackgroundResource(R.drawable.bg_shutter);
+        shutter.addView(inner,
+                new FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER));
+
+        shutterButton = shutter;
+        shutterButton.setEnabled(false);
+        shutterButton.setAlpha(0.55f);
+        row.addView(shutter, new LinearLayout.LayoutParams(dp(104), dp(104)));
+
+        TextView galleryButton = pill(getString(R.string.gallery_button), false);
+        galleryButton.setOnClickListener(v -> showGallery());
+        LinearLayout.LayoutParams galleryLp =
+                new LinearLayout.LayoutParams(0, dp(48), 1f);
+        galleryLp.leftMargin = dp(14);
+        row.addView(galleryButton, galleryLp);
+
+        bottom.addView(row, new LinearLayout.LayoutParams(MP, WC));
+
+        TextView hint = text(getString(R.string.save_hint), 11,
+                c(R.color.lofi_text_muted), null);
+        hint.setGravity(Gravity.CENTER);
+        hint.setLetterSpacing(0.02f);
+        LinearLayout.LayoutParams hintLp =
+                new LinearLayout.LayoutParams(MP, WC);
+        hintLp.topMargin = dp(14);
+        bottom.addView(hint, hintLp);
+
+        return bottom;
+    }
+
+    private TextView pill(String label, boolean accent) {
+        TextView tv = text(label, 14,
+                accent ? c(R.color.lofi_amber) : c(R.color.lofi_cream), medium());
+        tv.setGravity(Gravity.CENTER);
+        tv.setLetterSpacing(0.06f);
+        tv.setBackgroundResource(accent
+                ? R.drawable.bg_secondary_button_accent
+                : R.drawable.bg_secondary_button);
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        tv.setPadding(dp(8), 0, dp(8), 0);
+        return tv;
+    }
+
+    private FrameLayout.LayoutParams topParams() {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(MP, WC, Gravity.TOP);
+        lp.setMargins(dp(18), statusBarHeight() + dp(14), dp(18), 0);
+        return lp;
+    }
+
+    private FrameLayout.LayoutParams bottomParams() {
+        return new FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM);
+    }
+
+    private TextView text(String value, float sizeSp, int color, Typeface typeface) {
+        TextView tv = new TextView(this);
+        tv.setText(value);
+        tv.setTextSize(sizeSp);
+        tv.setTextColor(color);
+        if (typeface != null) tv.setTypeface(typeface);
+        return tv;
+    }
+
+    private Typeface medium() {
+        return Typeface.create("sans-serif-medium", Typeface.NORMAL);
+    }
+
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private int c(int resId) {
+        return getResources().getColor(resId);
+    }
+
+    private int statusBarHeight() {
+        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        return id > 0 ? getResources().getDimensionPixelSize(id) : dp(24);
+    }
+
+    private void setStatus(String message) {
+        if (status != null) status.setText(message);
+    }
+
+    private void setShutterReady(boolean ready) {
+        if (shutterButton == null) return;
+        shutterButton.setEnabled(ready);
+        shutterButton.setAlpha(ready ? 1f : 0.55f);
+    }
+
+    // ------------------------------------------------------------------
+    // Katalog / film seçimi
+    // ------------------------------------------------------------------
+
+    private void loadCatalog() {
         new Thread(() -> {
             try {
-                FilmLibrary lib = FilmLibrary.load(getApplicationContext());
+                final FilmLibrary lib = FilmLibrary.load(getApplicationContext());
                 runOnUiThread(() -> {
                     library = lib;
-                    FilmLibrary.Entry def = lib.findByName("Kodak Portra 400");
-                    if (def == null && !lib.entries().isEmpty()) def = lib.entries().get(0);
-                    recipe = def;
-                    roll = store.loadOrCreate(
-                            def == null ? "Film" : def.name,
-                            def == null ? "XMP" : def.source,
-                            def == null ? "" : (def.lutAsset != null ? def.lutAsset :
-                                    (def.lutFile != null ? def.lutFile.getAbsolutePath() : "")),
-                            def != null && def.isLut());
-                    updateInfo();
+                    recipe = findDefaultFilm(lib);
+                    updateFilmInfo();
+                    setStatus(getString(R.string.status_ready));
+                    setShutterReady(true);
                 });
-            } catch (Exception e) {
-                runOnUiThread(() -> info.setText("Katalog hatası: " + e.getMessage()));
+            } catch (final Exception e) {
+                Log.e(TAG, "Film kataloğu yüklenemedi", e);
+                runOnUiThread(() -> {
+                    String detail = e.getMessage() == null ? e.toString() : e.getMessage();
+                    setStatus(getString(R.string.status_catalog_error, detail));
+                });
             }
         }, "catalog").start();
     }
 
-    @Override
-    public void onRequestPermissionsResult(int req, String[] perms, int[] granted) {
-        super.onRequestPermissionsResult(req, perms, granted);
-        if (req == REQ_CAMERA && granted.length > 0 && granted[0] == PackageManager.PERMISSION_GRANTED)
-            openCamera();
+    /**
+     * "Kodak Portra 400" hem XMP preset hem de .cube LUT olarak bulunabildiği için
+     * varsayılan seçimde LUT sürümünü tercih eder.
+     */
+    private static FilmLibrary.Entry findDefaultFilm(FilmLibrary lib) {
+        FilmLibrary.Entry named = null;
+        for (FilmLibrary.Entry entry : lib.entries()) {
+            if (!DEFAULT_FILM.equals(entry.name)) continue;
+            if (entry.isLut()) return entry;
+            if (named == null) named = entry;
+        }
+        if (named != null) return named;
+        return lib.entries().isEmpty() ? null : lib.entries().get(0);
     }
+
+    private void updateFilmInfo() {
+        if (recipe == null) {
+            filmName.setText(R.string.film_loading);
+            sourceChip.setText(R.string.source_unknown);
+            return;
+        }
+        filmName.setText(recipe.name);
+        String source = recipe.source == null ? "" : recipe.source.toUpperCase(Locale.US);
+        sourceChip.setText(source.isEmpty() ? getString(R.string.source_unknown) : source);
+    }
+
+    private void showFilmPicker() {
+        if (library == null || library.entries().isEmpty()) {
+            Toast.makeText(this, R.string.catalog_not_ready, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        final List<FilmLibrary.Entry> entries = library.entries();
+        ListView list = new ListView(this);
+        styleList(list);
+        list.setAdapter(new FilmAdapter(entries));
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle(getString(R.string.film_picker_title, entries.size()));
+        builder.setView(list);
+        builder.setNegativeButton(getString(R.string.close), null);
+        final AlertDialog dialog = builder.create();
+
+        list.setOnItemClickListener((parent, view, position, id) -> {
+            FilmLibrary.Entry entry = entries.get(position);
+            recipe = entry;
+            updateFilmInfo();
+            setStatus(getString(R.string.next_frame, entry.name));
+            dialog.dismiss();
+        });
+        dialog.show();
+    }
+
+    private void styleList(ListView list) {
+        list.setBackgroundColor(c(R.color.lofi_surface));
+        list.setDivider(new ColorDrawable(c(R.color.lofi_outline)));
+        list.setDividerHeight(dp(1));
+        list.setSelector(new ColorDrawable(0x33E8642A));
+        list.setCacheColorHint(Color.TRANSPARENT);
+        list.setFastScrollEnabled(true);
+    }
+
+    private final class FilmAdapter extends BaseAdapter {
+        private final List<FilmLibrary.Entry> items;
+
+        FilmAdapter(List<FilmLibrary.Entry> items) {
+            this.items = items;
+        }
+
+        @Override public int getCount() { return items.size(); }
+
+        @Override public Object getItem(int position) { return items.get(position); }
+
+        @Override public long getItemId(int position) { return position; }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            FilmLibrary.Entry entry = items.get(position);
+            boolean selected = recipe == entry;
+
+            LinearLayout row = new LinearLayout(MainActivity.this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(18), dp(12), dp(18), dp(12));
+
+            TextView name = text(selected ? "✓ " + entry.name : entry.name, 15,
+                    selected ? c(R.color.lofi_amber) : c(R.color.lofi_cream), medium());
+            name.setMaxLines(2);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(name, new LinearLayout.LayoutParams(0, WC, 1f));
+
+            String source = entry.source == null ? "" : entry.source.toUpperCase(Locale.US);
+            TextView tag = text(source.isEmpty() ? "?" : source, 10,
+                    c(R.color.lofi_amber), medium());
+            tag.setBackgroundResource(R.drawable.bg_chip);
+            tag.setPadding(dp(10), dp(4), dp(10), dp(4));
+            tag.setLetterSpacing(0.12f);
+            LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(WC, WC);
+            tagLp.leftMargin = dp(12);
+            row.addView(tag, tagLp);
+
+            return row;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Galeri
+    // ------------------------------------------------------------------
+
+    private void showGallery() {
+        final List<GalleryItem> items = new ArrayList<>();
+        Cursor cursor = null;
+        try {
+            Uri uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            String[] projection;
+            String selection;
+            String[] args;
+            if (Build.VERSION.SDK_INT >= 29) {
+                projection = new String[]{
+                        MediaStore.Images.Media._ID,
+                        MediaStore.Images.Media.DISPLAY_NAME,
+                        MediaStore.Images.Media.DATE_ADDED,
+                        MediaStore.Images.Media.RELATIVE_PATH
+                };
+                selection = MediaStore.Images.Media.RELATIVE_PATH + " LIKE ?";
+                args = new String[]{"%Lofi%"};
+            } else {
+                projection = new String[]{
+                        MediaStore.Images.Media._ID,
+                        MediaStore.Images.Media.DISPLAY_NAME,
+                        MediaStore.Images.Media.DATE_ADDED,
+                        MediaStore.Images.Media.DATA
+                };
+                selection = MediaStore.Images.Media.DATA + " LIKE ?";
+                args = new String[]{"%Lofi%"};
+            }
+
+            cursor = getContentResolver().query(uri, projection, selection, args,
+                    MediaStore.Images.Media.DATE_ADDED + " DESC");
+            if (cursor == null) {
+                Toast.makeText(this, R.string.gallery_error, Toast.LENGTH_SHORT).show();
+                return;
+            }
+
+            int idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID);
+            int nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME);
+            int dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED);
+            while (cursor.moveToNext()) {
+                long id = cursor.getLong(idCol);
+                String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                long date = dateCol >= 0 ? cursor.getLong(dateCol) : 0L;
+                items.add(new GalleryItem(id, name, date));
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Galeri sorgusu başarısız", e);
+            Toast.makeText(this, R.string.gallery_error, Toast.LENGTH_SHORT).show();
+            return;
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+
+        if (items.isEmpty()) {
+            Toast.makeText(this, R.string.gallery_empty, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        ListView list = new ListView(this);
+        styleList(list);
+        list.setAdapter(new GalleryAdapter(items));
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle(getString(R.string.gallery_title, items.size()));
+        builder.setView(list);
+        builder.setNegativeButton(getString(R.string.close), null);
+        final AlertDialog dialog = builder.create();
+
+        list.setOnItemClickListener((parent, view, position, id) -> {
+            GalleryItem item = items.get(position);
+            Uri contentUri = ContentUris.withAppendedId(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, item.id);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(contentUri, "image/*");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                startActivity(intent);
+            } catch (ActivityNotFoundException | SecurityException e) {
+                Toast.makeText(MainActivity.this, R.string.gallery_open_error,
+                        Toast.LENGTH_SHORT).show();
+            }
+            dialog.dismiss();
+        });
+        dialog.show();
+    }
+
+    private final class GalleryAdapter extends BaseAdapter {
+        private final List<GalleryItem> items;
+
+        GalleryAdapter(List<GalleryItem> items) {
+            this.items = items;
+        }
+
+        @Override public int getCount() { return items.size(); }
+
+        @Override public Object getItem(int position) { return items.get(position); }
+
+        @Override public long getItemId(int position) { return items.get(position).id; }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            GalleryItem item = items.get(position);
+
+            LinearLayout row = new LinearLayout(MainActivity.this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(18), dp(12), dp(18), dp(12));
+
+            String label = item.name == null || item.name.trim().isEmpty()
+                    ? getString(R.string.gallery_untitled) : item.name;
+            TextView name = text(label, 15, c(R.color.lofi_cream), medium());
+            name.setMaxLines(1);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(name, new LinearLayout.LayoutParams(MP, WC));
+
+            CharSequence when = item.date > 0
+                    ? DateUtils.getRelativeTimeSpanString(item.date * 1000L,
+                            System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+                    : getString(R.string.gallery_date_unknown);
+            TextView subtitle = text(when.toString(), 12,
+                    c(R.color.lofi_text_secondary), null);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(MP, WC);
+            subLp.topMargin = dp(3);
+            row.addView(subtitle, subLp);
+
+            return row;
+        }
+    }
+
+    private static final class GalleryItem {
+        final long id;
+        final String name;
+        final long date;
+
+        GalleryItem(long id, String name, long date) {
+            this.id = id;
+            this.name = name;
+            this.date = date;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // İzinler
+    // ------------------------------------------------------------------
+
+    private boolean hasCameraPermission() {
+        return Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** WRITE_EXTERNAL_STORAGE yalnızca API 23-28 arasında çalışma zamanı izni ister. */
+    private boolean needsStoragePermission() {
+        return Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 28;
+    }
+
+    private boolean hasStoragePermission() {
+        return !needsStoragePermission()
+                || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestMissingPermissions() {
+        if (Build.VERSION.SDK_INT < 23) return;
+
+        List<String> missing = new ArrayList<>();
+        if (!hasCameraPermission()) missing.add(Manifest.permission.CAMERA);
+        if (needsStoragePermission() && !hasStoragePermission())
+            missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+
+        if (!missing.isEmpty())
+            requestPermissions(missing.toArray(new String[0]), REQ_PERMISSIONS);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_PERMISSIONS) return;
+
+        boolean cameraGranted = hasCameraPermission();
+        boolean storageGranted = hasStoragePermission();
+
+        if (cameraGranted) openCamera();
+        else setStatus(getString(R.string.status_permission));
+
+        if (cameraGranted && !storageGranted) {
+            setStatus(getString(R.string.status_storage_permission));
+            Toast.makeText(this, R.string.status_storage_permission, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Kamera
+    // ------------------------------------------------------------------
 
     private void openCamera() {
         if (camera != null) return;
-        if (Build.VERSION.SDK_INT >= 23
-                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
+        if (!hasCameraPermission()) return;
+
         try {
-            camera = Camera.open();
-            Camera.Parameters p = camera.getParameters();
+            cameraId = findBackCamera();
+            camera = cameraId >= 0 ? Camera.open(cameraId) : Camera.open();
 
-            Camera.Size best = null;
-            for (Camera.Size s : p.getSupportedPictureSizes()) {
-                long pixels = (long) s.width * s.height;
-                if (pixels <= 12000000L && (best == null || pixels > (long) best.width * best.height))
-                    best = s;
+            Camera.Parameters params = camera.getParameters();
+
+            Camera.Size picture = choosePictureSize(params.getSupportedPictureSizes());
+            if (picture != null) params.setPictureSize(picture.width, picture.height);
+
+            Camera.Size previewSize = choosePreviewSize(params.getSupportedPreviewSizes());
+            if (previewSize != null) params.setPreviewSize(previewSize.width, previewSize.height);
+
+            params.setJpegQuality(95);
+            List<String> focusModes = params.getSupportedFocusModes();
+            if (focusModes != null
+                    && focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)) {
+                params.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE);
             }
-            if (best != null) p.setPictureSize(best.width, best.height);
-            p.setJpegQuality(95);
 
-            int rotation = getWindowManager().getDefaultDisplay().getRotation() * 90;
-            Camera.CameraInfo ci = new Camera.CameraInfo();
-            Camera.getCameraInfo(Camera.CameraInfo.CAMERA_FACING_BACK, ci);
-            int degrees = (ci.orientation - rotation + 360) % 360;
-            camera.setDisplayOrientation(degrees);
-            p.setRotation(degrees);
-            try { camera.setParameters(p); } catch (RuntimeException ignored) { }
+            Camera.CameraInfo info = new Camera.CameraInfo();
+            Camera.getCameraInfo(cameraId >= 0 ? cameraId : 0, info);
+            int degrees = getWindowManager().getDefaultDisplay().getRotation() * 90;
+            int result;
+            if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
+                result = (info.orientation + degrees) % 360;
+                result = (360 - result) % 360;
+            } else {
+                result = (info.orientation - degrees + 360) % 360;
+            }
+            camera.setDisplayOrientation(result);
+            params.setRotation(result);
+
+            try {
+                camera.setParameters(params);
+            } catch (RuntimeException ignored) {
+                // Bazı cihazlar seçilen kombinasyonu reddeder; varsayılanlarla devam et.
+            }
 
             camera.setPreviewDisplay(preview.getHolder());
             camera.startPreview();
         } catch (Exception e) {
-            info.setText("Kamera açılamadı: " + e.getMessage());
-            camera = null;
+            Log.e(TAG, "Kamera açılamadı", e);
+            if (camera != null) {
+                try { camera.release(); } catch (Exception ignored) { }
+                camera = null;
+            }
+            String detail = e.getMessage() == null ? e.toString() : e.getMessage();
+            setStatus(getString(R.string.status_camera_error, detail));
         }
+    }
+
+    private int findBackCamera() {
+        int count = Camera.getNumberOfCameras();
+        Camera.CameraInfo info = new Camera.CameraInfo();
+        for (int i = 0; i < count; i++) {
+            Camera.getCameraInfo(i, info);
+            if (info.facing == Camera.CameraInfo.CAMERA_FACING_BACK) return i;
+        }
+        return count > 0 ? 0 : -1;
+    }
+
+    private Camera.Size choosePictureSize(List<Camera.Size> sizes) {
+        if (sizes == null || sizes.isEmpty()) return null;
+        Camera.Size best = null;
+        long bestPixels = 0;
+        for (Camera.Size size : sizes) {
+            long pixels = (long) size.width * size.height;
+            if (pixels <= 12000000L && pixels > bestPixels) {
+                best = size;
+                bestPixels = pixels;
+            }
+        }
+        if (best == null) {
+            for (Camera.Size size : sizes) {
+                long pixels = (long) size.width * size.height;
+                if (pixels > bestPixels) {
+                    best = size;
+                    bestPixels = pixels;
+                }
+            }
+        }
+        return best;
+    }
+
+    private Camera.Size choosePreviewSize(List<Camera.Size> sizes) {
+        if (sizes == null || sizes.isEmpty()) return null;
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
+        double target = (double) Math.max(metrics.widthPixels, metrics.heightPixels)
+                / Math.max(1, Math.min(metrics.widthPixels, metrics.heightPixels));
+
+        Camera.Size best = null;
+        double bestDiff = Double.MAX_VALUE;
+        long bestPixels = 0;
+        for (Camera.Size size : sizes) {
+            long pixels = (long) size.width * size.height;
+            if (pixels > 1920L * 1080L) continue;
+            double ratio = (double) Math.max(size.width, size.height)
+                    / Math.max(1, Math.min(size.width, size.height));
+            double diff = Math.abs(ratio - target);
+            if (best == null || diff < bestDiff - 0.001
+                    || (Math.abs(diff - bestDiff) <= 0.001 && pixels > bestPixels)) {
+                best = size;
+                bestDiff = diff;
+                bestPixels = pixels;
+            }
+        }
+        return best != null ? best : sizes.get(0);
     }
 
     private void releaseCamera() {
         if (camera != null) {
             try { camera.stopPreview(); } catch (Exception ignored) { }
-            camera.release();
+            try { camera.setPreviewCallback(null); } catch (Exception ignored) { }
+            try { camera.release(); } catch (Exception ignored) { }
             camera = null;
         }
+        // Kamera oturumu bitti; eski bir yakalama geri çağrısı kalan olsa bile
+        // yeni oturumun deklanşörünü kilitlemesin.
+        busy = false;
     }
 
-    @Override protected void onPause() { super.onPause(); releaseCamera(); }
-    @Override protected void onResume() {
-        super.onResume();
-        if (camera == null && preview != null && preview.getHolder().getSurface() != null) openCamera();
+    private void restartPreview() {
+        if (camera == null || isFinishing()) return;
+        try {
+            camera.startPreview();
+        } catch (Exception ignored) {
+            // Yüzey henüz hazır değilse surfaceCreated yeniden dener.
+        }
     }
+
+    // ------------------------------------------------------------------
+    // Çekim
+    // ------------------------------------------------------------------
 
     private void shoot() {
-        if (camera == null || roll == null || busy || roll.isFull()) {
-            if (roll != null && roll.isFull()) info.setText("Rulo doldu — yıkanıyor");
+        if (busy) return;
+        if (camera == null) {
+            setStatus(getString(R.string.status_no_camera));
             return;
         }
+        if (library == null || recipe == null) {
+            setStatus(getString(R.string.catalog_not_ready));
+            return;
+        }
+        if (!hasStoragePermission()) {
+            setStatus(getString(R.string.status_storage_permission));
+            requestMissingPermissions();
+            return;
+        }
+
         busy = true;
+        setStatus(getString(R.string.status_shooting));
+
+        final FilmLibrary.Entry shotRecipe = recipe;
+        final FilmLibrary lib = library;
+        final Camera shotCamera = camera;
+        final long seed = System.currentTimeMillis() * SEED_FACTOR;
+
         try {
+            try { camera.stopPreview(); } catch (Exception ignored) { }
+
             camera.takePicture(null, null, (data, cam) -> {
-                saver.execute(() -> {
-                    try {
-                        FileOutputStream out = new FileOutputStream(store.frameFile(roll, roll.shots));
-                        out.write(data);
-                        out.close();
-                    } catch (Exception e) {
-                        runOnUiThread(() -> info.setText("Kare kaydedilemedi: " + e.getMessage()));
-                    }
+                if (data == null) {
                     runOnUiThread(() -> {
-                        roll.shots++;
-                        store.save(roll);
-                        updateInfo();
-                        if (roll.isFull()) startLab();
-                        else {
-                            busy = false;
-                            try { camera.startPreview(); } catch (Exception ignored) { }
-                        }
+                        if (camera != shotCamera) return;
+                        busy = false;
+                        setStatus(getString(R.string.status_no_frame));
+                        restartPreview();
                     });
+                    return;
+                }
+
+                // Vizörü hemen geri getir; kayıt arka planda sürsün.
+                runOnUiThread(() -> {
+                    if (camera == shotCamera) restartPreview();
                 });
+
+                try {
+                    ShotProcessor.process(getApplicationContext(), data, shotRecipe, lib, seed,
+                            (ok, message) -> runOnUiThread(() -> {
+                                // Kamera oturumu değiştiyse eski kaydın sonucu
+                                // yeni çekimin durumunu ezmesin.
+                                if (camera != shotCamera) return;
+                                busy = false;
+                                String text = message;
+                                if (text == null || text.trim().isEmpty()) {
+                                    text = getString(ok
+                                            ? R.string.saved_default
+                                            : R.string.save_failed_default);
+                                }
+                                setStatus(text);
+                                Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show();
+                                restartPreview();
+                            }));
+                } catch (Exception e) {
+                    Log.e(TAG, "Fotoğraf işlenemedi", e);
+                    runOnUiThread(() -> {
+                        if (camera != shotCamera) return;
+                        busy = false;
+                        setStatus(getString(R.string.save_failed_default));
+                        restartPreview();
+                    });
+                }
             });
         } catch (Exception e) {
             busy = false;
-            info.setText("Çekim hatası: " + e.getMessage());
+            String detail = e.getMessage() == null ? e.toString() : e.getMessage();
+            setStatus(getString(R.string.shoot_error, detail));
+            restartPreview();
         }
     }
 
-    private void updateInfo() {
-        if (roll == null) return;
-        counter.setText(roll.shots + " / " + roll.total);
-        String state = "loading".equals(roll.state) ? "Ruloda"
-                : "in_lab".equals(roll.state) ? "Yıkanıyor" : "Hazır";
-        info.setText(roll.recipeName + "  ·  " + state + "  ·  " + roll.developed + " baskı");
+    // ------------------------------------------------------------------
+    // Yaşam döngüsü
+    // ------------------------------------------------------------------
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (library != null && recipe != null && hasCameraPermission() && hasStoragePermission())
+            setStatus(getString(R.string.status_ready));
+        if (preview != null && preview.getHolder().getSurface() != null) openCamera();
     }
 
-    private void startLab() {
-        info.setText("Rulo laboratuvara gönderildi…");
-        LabProcessor.develop(this, roll, library, new LabProcessor.Listener() {
-            @Override public void onProgress(int done, int total) {
-                info.setText("Yıkanıyor: " + done + " / " + total);
-                updateInfo();
-            }
-            @Override public void onDone(Roll r) {
-                busy = false;
-                updateInfo();
-                Toast.makeText(MainActivity.this, "Rulo hazır — galeriye bak", Toast.LENGTH_SHORT).show();
-                roll = null; // bir sonraki çekim yeni rulo açar
-                try { camera.startPreview(); } catch (Exception ignored) { }
-            }
-            @Override public void onError(Exception e) {
-                busy = false;
-                info.setText("Lab hatası: " + e.getMessage());
-            }
-        });
+    @Override
+    protected void onPause() {
+        super.onPause();
+        releaseCamera();
     }
 
-    private void showFilmPicker() {
-        if (library == null || library.entries().isEmpty()) return;
-        final List<FilmLibrary.Entry> list = library.entries();
-        String[] names = new String[list.size()];
-        for (int i = 0; i < list.size(); i++)
-            names[i] = list.get(i).name + "  [" + list.get(i).source + "]";
-        AlertDialog.Builder b = new AlertDialog.Builder(this);
-        b.setTitle("Film seç (" + list.size() + ")");
-        ListView lv = new ListView(this);
-        lv.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, names));
-        lv.setOnItemClickListener((p, v, pos, id) -> {
-            FilmLibrary.Entry e = list.get(pos);
-            recipe = e;
-            String lutPath = e.lutAsset != null ? e.lutAsset
-                    : (e.lutFile != null ? e.lutFile.getAbsolutePath() : "");
-            roll = store.loadOrCreate(e.name, e.source, lutPath, e.isLut());
-            updateInfo();
-            Toast.makeText(this, "Film: " + e.name, Toast.LENGTH_SHORT).show();
-        });
-        b.setView(lv);
-        b.setNegativeButton("Kapat", null);
-        b.show();
-    }
-
-    private void showGallery() {
-        final List<String> paths = new ArrayList<>();
-        final List<String> labels = new ArrayList<>();
-        for (Roll r : store.list()) {
-            for (int i = 0; i < r.prints.size(); i++) {
-                paths.add(r.prints.get(i));
-                labels.add(r.recipeName + "  #" + (i + 1) + "  (" + r.id + ")");
-            }
-        }
-        if (paths.isEmpty()) {
-            Toast.makeText(this, "Henüz baskı yok", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        AlertDialog.Builder b = new AlertDialog.Builder(this);
-        b.setTitle("Baskılar (" + paths.size() + ")");
-        ListView lv = new ListView(this);
-        lv.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, labels));
-        lv.setOnItemClickListener((p, v, pos, id) -> {
-            Bitmap bmp = BitmapFactory.decodeFile(paths.get(pos));
-            if (bmp == null) return;
-            ImageView iv = new ImageView(this);
-            iv.setImageBitmap(bmp);
-            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            new AlertDialog.Builder(this).setTitle(labels.get(pos)).setView(iv)
-                    .setPositiveButton("Kapat", null).show();
-        });
-        b.setView(lv);
-        b.setNegativeButton("Kapat", null);
-        b.show();
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        releaseCamera();
     }
 }

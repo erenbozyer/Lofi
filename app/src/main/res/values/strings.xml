@@ -1,4 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Lofi</string>
+
+    <!-- Üst bilgi çubuğu -->
+    <string name="film_label">LOFI · SEÇİLİ FİLM</string>
+    <string name="film_loading">Yükleniyor…</string>
+    <string name="source_unknown">—</string>
+    <string name="status_loading">Katalog yükleniyor…</string>
+    <string name="status_ready">Hazır · deklanşöre bas</string>
+    <string name="status_shooting">Çekiliyor…</string>
+    <string name="status_no_camera">Kamera hazır değil</string>
+    <string name="status_no_frame">Kare alınamadı</string>
+    <string name="status_catalog_error">Katalog hatası: %1$s</string>
+    <string name="status_camera_error">Kamera açılamadı: %1$s</string>
+    <string name="status_permission">Kamera izni gerekli</string>
+    <string name="status_storage_permission">Depolama izni gerekli — kayıt yapılamaz</string>
+
+    <!-- Alt kontroller -->
+    <string name="film_button">Film</string>
+    <string name="gallery_button">Galeri</string>
+    <string name="shutter_description">Fotoğraf çek</string>
+    <string name="save_hint">Her kare orijinal + efektli olarak galeriye kaydedilir</string>
+
+    <!-- Film seçici -->
+    <string name="film_picker_title">Film seç · %1$d</string>
+    <string name="next_frame">Sıradaki kare · %1$s</string>
+    <string name="close">Kapat</string>
+    <string name="catalog_not_ready">Katalog yükleniyor…</string>
+
+    <!-- Galeri -->
+    <string name="gallery_title">Galeri · %1$d</string>
+    <string name="gallery_empty">Henüz Lofi fotoğrafı yok</string>
+    <string name="gallery_error">Galeri okunamadı</string>
+    <string name="gallery_open_error">Fotoğraf açılamadı</string>
+    <string name="gallery_untitled">Lofi fotoğrafı</string>
+    <string name="gallery_date_unknown">Tarih bilinmiyor</string>
+
+    <!-- Çekim sonucu -->
+    <string name="saved_default">Orijinal + efektli kaydedildi</string>
+    <string name="save_failed_default">Kayıt başarısız</string>
+    <string name="shoot_error">Çekim hatası: %1$s</string>
 </resources>

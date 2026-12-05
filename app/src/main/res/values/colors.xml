@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="lofi_bg">#15110E</color>
+    <color name="lofi_surface">#1E1813</color>
+    <color name="lofi_surface_alt">#241D17</color>
+    <color name="lofi_cream">#F2E6D0</color>
+    <color name="lofi_amber">#E8642A</color>
+    <color name="lofi_text_secondary">#B3F2E6D0</color>
+    <color name="lofi_text_muted">#80F2E6D0</color>
+    <color name="lofi_outline">#33F2E6D0</color>
+    <color name="lofi_outline_soft">#1FF2E6D0</color>
+    <color name="lofi_amber_soft">#1FE8642A</color>
+    <color name="lofi_amber_outline">#59E8642A</color>
+    <color name="lofi_amber_ripple">#4DE8642A</color>
+    <color name="lofi_scrim">#F215110E</color>
+</resources>

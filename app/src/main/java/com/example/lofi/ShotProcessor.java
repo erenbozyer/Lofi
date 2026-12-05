@@ -1,0 +1,181 @@
+package com.example.lofi;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import com.example.lofi.engine.FilmLibrary;
+import com.example.lofi.engine.FilmStock;
+import com.example.lofi.engine.Lut3D;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+
+/**
+ * Tek bir deklanşör karesini işler: orijinal JPEG'i ve seçili film/LUT
+ * uygulanmış efektli JPEG'i galeriye kaydeder.
+ *
+ * <p>Rulo / laboratuvar beklemesi yoktur. Her çekim anında iki görüntü üretir.</p>
+ */
+public final class ShotProcessor {
+
+    private static final String TAG = "LofiShot";
+
+    public interface Listener {
+        void onSaved(boolean ok, String message);
+    }
+
+    private ShotProcessor() { }
+
+    /**
+     * Kareyi arka planda işler. {@link Listener} ana (UI) iş parçacığında çağrılır.
+     *
+     * @param ctx      uygulama bağlamı
+     * @param jpeg     kamera JPEG baytları
+     * @param recipe   seçili film/LUT kaydı
+     * @param lib      film kataloğu (LUT okumak için)
+     * @param seed     bu çekime özel tohum
+     * @param listener sonuç geri çağrısı (null olabilir)
+     */
+    public static void process(Context ctx, byte[] jpeg, FilmLibrary.Entry recipe,
+                               FilmLibrary lib, long seed, Listener listener) {
+        if (ctx == null) {
+            notify(listener, false, "Uygulama bağlamı yok");
+            return;
+        }
+
+        final Context app = ctx.getApplicationContext();
+        final Handler ui = new Handler(Looper.getMainLooper());
+
+        new Thread(() -> {
+            boolean ok;
+            String message;
+            try {
+                message = run(app, jpeg, recipe, lib, seed);
+                ok = true;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                Log.e(TAG, "shot interrupted", e);
+                ok = false;
+                message = "İşlem kesildi";
+            } catch (Throwable t) {
+                Log.e(TAG, "shot failed", t);
+                ok = false;
+                message = t.getMessage() != null ? t.getMessage() : "Kare kaydedilemedi";
+            }
+
+            final boolean finalOk = ok;
+            final String finalMessage = message;
+            ui.post(() -> {
+                if (listener != null) listener.onSaved(finalOk, finalMessage);
+            });
+        }, "shot-processor").start();
+    }
+
+    private static void notify(Listener listener, boolean ok, String message) {
+        if (listener == null) return;
+        new Handler(Looper.getMainLooper()).post(() -> listener.onSaved(ok, message));
+    }
+
+    /** @return başarı mesajı; hata durumunda istisna fırlatır. */
+    private static String run(Context ctx, byte[] jpeg, FilmLibrary.Entry recipe,
+                              FilmLibrary lib, long seed) throws Exception {
+        if (jpeg == null || jpeg.length == 0) {
+            throw new IllegalArgumentException("Boş görüntü verisi");
+        }
+        if (recipe == null) {
+            throw new IllegalArgumentException("Film seçilmedi");
+        }
+
+        // Her çekimde farklı tohum; çağıran 0 verirse zaman tabanlı üret.
+        final long effectiveSeed = seed != 0L ? seed : System.currentTimeMillis() * 1000003L;
+        final long now = System.currentTimeMillis();
+        final String suffix = Long.toHexString(effectiveSeed);
+
+        // 1) ORİJİNAL: baytları uygulama özel dosyasına yaz, galeriye yayınla.
+        File originals = ensureDir(new File(ctx.getFilesDir(), "originals"));
+        File origFile = new File(originals, "orig_" + now + "_" + suffix + ".jpg");
+        writeBytes(origFile, jpeg);
+        try {
+            Uri origUri = GalleryPublisher.publish(ctx, origFile,
+                    "ORIG_" + now + "_" + suffix + ".jpg");
+            if (origUri == null) {
+                throw new IllegalStateException("Orijinal görüntü galeriye kaydedilemedi");
+            }
+        } finally {
+            deleteQuietly(origFile);
+        }
+
+        // 2) JPEG'i çöz.
+        Bitmap bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+        if (bitmap == null) {
+            throw new IllegalStateException("JPEG çözülemedi");
+        }
+
+        Bitmap developed = null;
+        File effectFile = null;
+        try {
+            // 3) Efekti çöz: LUT ise Lut3D + NEUTRAL, değilse kaydın stoğu.
+            FilmStock stock;
+            Lut3D lut = null;
+            if (recipe.isLut()) {
+                if (lib == null) throw new IllegalStateException("Film kataloğu yok");
+                lut = Lut3D.parse(lib.readLut(recipe));
+                stock = FilmStock.NEUTRAL;
+            } else {
+                stock = recipe.stock != null ? recipe.stock : FilmStock.NEUTRAL;
+            }
+
+            // 4) Efekti uygula (arka plan iş parçacığında senkron).
+            developed = Developer.developSync(ctx, bitmap, stock, effectiveSeed, lut);
+            if (developed == null) {
+                throw new IllegalStateException("Efekt uygulanamadı");
+            }
+
+            // 5) Geçici JPEG'e sıkıştır ve galeriye yayınla.
+            File effects = ensureDir(new File(ctx.getFilesDir(), "effects"));
+            effectFile = new File(effects, "lofi_" + now + "_" + suffix + ".jpg");
+            try (OutputStream os = new FileOutputStream(effectFile)) {
+                if (!developed.compress(Bitmap.CompressFormat.JPEG, 92, os)) {
+                    throw new IllegalStateException("JPEG sıkıştırılamadı");
+                }
+            }
+
+            Uri effUri = GalleryPublisher.publish(ctx, effectFile,
+                    "LOFI_" + now + "_" + suffix + ".jpg");
+            if (effUri == null) {
+                throw new IllegalStateException("Efektli görüntü galeriye kaydedilemedi");
+            }
+        } finally {
+            if (developed != null) developed.recycle();
+            bitmap.recycle();
+            if (effectFile != null) deleteQuietly(effectFile);
+        }
+
+        return "Orijinal + efekt galeriye kaydedildi";
+    }
+
+    private static File ensureDir(File dir) throws Exception {
+        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) {
+            throw new IllegalStateException("Klasör oluşturulamadı: " + dir);
+        }
+        return dir;
+    }
+
+    private static void writeBytes(File file, byte[] data) throws Exception {
+        try (OutputStream os = new FileOutputStream(file)) {
+            os.write(data);
+        }
+    }
+
+    private static void deleteQuietly(File file) {
+        try {
+            if (file != null && file.exists()) file.delete();
+        } catch (Exception ignored) { }
+    }
+}

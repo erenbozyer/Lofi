@@ -1,4 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/lofi_bg</item>
+        <item name="android:colorPrimary">@color/lofi_bg</item>
+        <item name="android:colorPrimaryDark">@color/lofi_bg</item>
+        <item name="android:colorAccent">@color/lofi_amber</item>
+        <item name="android:colorControlActivated">@color/lofi_amber</item>
+        <item name="android:textColorPrimary">@color/lofi_cream</item>
+        <item name="android:textColorSecondary">@color/lofi_text_secondary</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/lofi_bg</item>
+        <item name="android:alertDialogTheme">@style/LofiDialog</item>
+    </style>
+
+    <style name="LofiDialog" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@color/lofi_surface</item>
+        <item name="android:colorAccent">@color/lofi_amber</item>
+        <item name="android:colorControlActivated">@color/lofi_amber</item>
+        <item name="android:textColorPrimary">@color/lofi_cream</item>
+        <item name="android:textColorSecondary">@color/lofi_text_secondary</item>
+    </style>
+
 </resources>
