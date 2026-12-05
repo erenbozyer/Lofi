@@ -1,0 +1,46 @@
+# Product Requirements Document
+
+## 01 Product Overview
+- **Product Name:** Lofi
+- **Tagline:** Analog film ruhunu, düzenleme yapmadan tek deklanşörle yakalayan Android film kamerası.
+- **Description:** Lofi, telefon kamerasını sade bir analog fotoğraf makinesine dönüştüren native Android (Java) uygulamasıdır. Kullanıcı 515 film tarifinden birini seçer, deklanşöre basar ve aynı kare için iki görsel kaydedilir: dokunulmamış `ORIG_…` ve seçilen filmin efektli `LOFI_…` hâli. Tüm işleme cihazda yapılır; hesap, bulut, yükleme, rulo sayacı veya laboratuvar beklemesi yoktur.
+
+## 02 Problem
+- Analog film görünümü, preset yönetimi veya çok adımlı düzenleme uygulamalarında uzun renk ayarı gerektirir.
+- Hesap ve bulut tabanlı uygulamalar fotoğrafların yüklenmesini, internet bağlantısını ve bekleme süresini zorunlu kılar.
+- Film simülasyonu uygulamaları 12 karelik rulo, kare sayacı ve laboratuvar beklemesi gibi gereksiz sürtünme ekler.
+- Kullanıcılar genellikle ya ham kareyi ya da efektli kareyi saklar; orijinali kaybetmeden hızlı film sonucu almak zordur.
+- Fotoğrafların sunucuya gönderilmesi gizlilik ve çevrimdışı kullanım konusunda endişe yaratır.
+
+## 03 Goal
+Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden kısa sürede hem `ORIG_…` hem `LOFI_…` görselini cihaz galerisine kaydetmesini sağlamak.
+
+## 04 Target Users
+- Analog film estetiğini seven, dijital fotoğrafta klasik stok görünümü arayan kullanıcılar.
+- Telefonuyla hızlıca film görünümü elde etmek isteyen amatör fotoğrafçılar.
+- Renk ayarı, preset yönetimi veya düzenleme uygulamalarıyla uğraşmak istemeyen günlük kullanıcılar.
+
+## 05 Core Features (Version 1)
+- **Anlık çift kayıt:** Deklanşör anında kare işlenir; `ORIG_…` (ham) ve `LOFI_…` (efektli) iki görsel galeriye kaydedilir. Rulo, 12 kare sayacı veya laboratuvar beklemesi yoktur.
+- **515 film tarifi:** 451 Lightroom XMP preset + 64 adet 3D `.cube` LUT; Kodak/Fuji klasik stokları, siyah-beyaz ve sinematik görünümler.
+- **Film efekt motoru:** 256 kademeli ton eğrisi, otomatik beyaz denge, sıcaklık/tint, doygunluk+vibrance, gölge/vurgu renk tonlaması, keskinleştirme, deterministik film greni, halation, bloom ve vignette.
+- **3D LUT işleme:** `.cube` LUT'lar trilinear örneklemeyle uygulanır; işlem CPU'da bantlar halinde çok iş parçacıklı çalışır.
+- **Film seçici:** Vizördeki **Film** düğmesiyle 515 tarif taranır; seçilen tarif sonraki çekime uygulanır.
+- **Tam ekran vizör ve sade arayüz:** Yarı saydam yuvarlatılmış üst bilgi çubuğu, büyük dairesel deklanşör, ayrı **Film** ve **Galeri** düğmeleri; koyu kahve, krem ve amber tema.
+- **Uygulama içi galeri:** Son çekimler uygulamada görüntülenir; dosyalar Android galerisinde `Pictures/Lofi` altına da kaydedilir.
+- **Cihazda ve çevrimdışı:** Hesap, bulut ve yükleme yoktur; fotoğraflar sunucuya gönderilmez ve internet olmadan çekim yapılabilir.
+
+## 06 Out of Scope (for now)
+- Flaş ve EV (pozlama) kontrolü.
+- Kendi `.cube` dosyasını içe aktarma arayüzü.
+- Cihaza göre kamera yönlendirme ince ayarı.
+- Wi-Fi paylaşım sunucusu.
+- Düzenleme ve arkadan işleme kuyruğu.
+- Sosyal özellikler ve kullanıcı hesabı.
+
+## 07 Success Metrics
+- Deklanşörden `ORIG_…` ve `LOFI_…` dosyalarının galeriye yazılmasına kadar geçen süre < 2 sn.
+- Çekim başına kaydedilen görsel sayısı = 2; eksik veya tek kayıt oranı < %1.
+- Film seçicide erişilebilen tarif sayısı = 515 (451 XMP + 64 `.cube`).
+- Sunucuya gönderilen fotoğraf sayısı = 0; hesap ve bulut yükleme yok.
+- Uçak modunda vizör, film seçimi, çekim, çift kayıt ve uygulama içi galeri çalışır.
