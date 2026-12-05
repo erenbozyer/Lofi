@@ -1,76 +1,39 @@
-# Lofi — GitHub Actions ile APK derleme
+# Lofi
+**Analog film ruhu, artık cebinizde.**
 
-Laptopa **Android Studio, Gradle, SDK veya ek bir uygulama kurmana gerek yok.**
-Derleme tamamen GitHub'ın ubuntu runner'ında yapılır (Android SDK orada hazır gelir).
+Karmaşık düzenleme uygulamaları ve saatler süren renk çalışmaları olmadan analog film görünümü yakalamak isteyenler için tasarlandı. Lofi, telefonunuzun kamerasını sade bir analog fotoğraf makinesine dönüştürür: filminizi seçin, deklanşöre basın; kare anında işlenir ve galerinize iki fotoğraf olarak kaydedilir — dokunulmamış orijinali ve seçtiğiniz filmin karakterini taşıyan versiyonu. Hesap yok, yükleme yok, bekleme yok.
 
-## Kullanım
+## Öne Çıkan Özellikler
 
-1. Bu klasörü (repo adı: **Lofi**) GitHub'daki `Lofi` repositorisine yükle:
+- **515 film tarifi.** 451 Lightroom XMP preset'i ve 64 adet 3D `.cube` LUT; klasik stoklardan sinematik görünümlere uzanan geniş bir seçki.
+- **Anında çift kayıt.** Her çekimde iki fotoğraf: `ORIG_…` dokunulmamış orijinal, `LOFI_…` seçtiğiniz filmin efektli hâli.
+- **Zengin renk işleme.** 256 kademeli ton eğrisi, otomatik beyaz denge, sıcaklık/tint, doygunluk+vibrance, gölge/vurgu tonlaması ve keskinleştirme.
+- **Analog doku.** Deterministik film greni, halation (ışık sızıntısı), bloom ve vignette ile her kareye organik bir karakter.
+- **Beklemesiz çekim.** 12 karelik rulo, kare sayacı veya laboratuvar beklemesi yok; deklanşöre bastığınız an sonuç hazır.
+- **Sade ve odaklı arayüz.** Tam ekran vizör, yarı saydam, yuvarlatılmış üst bilgi çubuğu, büyük dairesel deklanşör ve ayrı Film ve Galeri düğmeleri; koyu kahve, krem ve amber tonlarında sıcak bir tema.
+- **Galerinizde.** Son çekimleri uygulama içinden görüntüleyin; fotoğraflar Android galerinizde `Pictures/Lofi` albümüne de kaydedilir.
 
-   ```bash
-   git init
-   git add .
-   git commit -m "initial build"
-   git remote add origin https://github.com/<kullanici>/Lofi.git
-   git push -u origin main
-   ```
+## Nasıl Çalışır?
 
-   Terminal istemezsen GitHub web arayüzünden "Upload files" ile de yapabilirsin.
+1. **Filminizi seçin.** Kamera önizlemesindeyken **Film** düğmesine dokunun; 515 tarif arasından size uygun olanı seçin.
+2. **Deklanşöre basın.** O anki kare yakalanır ve seçtiğiniz film tarifi anında uygulanır.
+3. **İki fotoğrafınız hazır.** `ORIG_…` orijinal ve `LOFI_…` efektli versiyon galeriye kaydedilir. Sonuçları **Galeri** düğmesinden veya Android galerinizdeki **Lofi** albümünden açabilirsiniz.
 
-2. Repo → **Actions** sekmesi → *Build Lofi APK* iş akışı otomatik çalışır.
+## Film Kütüphanesi
 
-3. İş bitince **Artifacts → lofi-debug-apk** dosyasını indir.
-   İçinde `app-debug.apk` olur. Açılınca ekranda **"BUILD OK — Lofi"** yazısını görmelisin.
+Lofi'nin kütüphanesinde **515 film tarifi** bulunur: **451 Lightroom XMP preset'i** ve **64 adet 3D `.cube` LUT**. Kodak Portra 400, Fuji Velvia 50 gibi tanıdık stoklardan siyah-beyaz ve sinematik görünümlere uzanan seçkide portre, sokak ve manzara çekimleriniz için doğru karakteri bulun.
 
-## Proje adları
+## Gizlilik
 
-| Yer | Değer |
-|---|---|
-| Repo / proje | `Lofi` |
-| Uygulama adı | `Lofi` |
-| Paket / namespace | `com.example.lofi` |
-| Debug artifact | `lofi-debug-apk` |
-| Release artifact | `lofi-release-apk` |
+Lofi'de hesap, kayıt veya bulut yoktur. Fotoğraflarınız yüklenmez, paylaşılmaz ve hiçbir sunucuya gönderilmez. Tüm efekt işleme cihazınızda gerçekleşir; kareleriniz yalnızca sizin galerinizde kalır. İnternet bağlantısı olmadan da çekim yapabilirsiniz.
 
-## Ne kurmana gerek yok?
+## Gereksinimler
 
-- Android Studio ❌
-- Android SDK ❌
-- Gradle ❌
-- JDK ❌ (runner'da JDK 17 var)
-- Unity / Flutter ❌ (proje saf Java + Android Gradle Plugin)
+- **Android 5.0 (Lollipop) veya üzeri** bir cihaz.
+- **Çalışan bir kamera.**
+- **Kamera izni.** Uygulamanın temel işlevi için gereklidir.
+- **Depolama izni (yalnızca Android 9 ve altı).** Fotoğraflar `Pictures/Lofi` albümüne kaydedilir. Android 10 ve üzerinde ek izin gerekmez.
 
-## Yapı
+## Lisans / Telif
 
-```
-settings.gradle.kts              rootProject.name = "Lofi"
-build.gradle.kts                 AGP 8.5.2
-gradle/wrapper/*                 Gradle 8.7 sarmalayıcısı (dosya, kurulum değil)
-app/build.gradle.kts             compileSdk 34 / minSdk 21 / Java 17 / ZXing
-app/src/main/AndroidManifest.xml izinler + giriş aktivitesi
-app/src/main/java/com/example/lofi/MainActivity.java
-.github/workflows/build.yml      CI iş akışı
-```
-
-## İmzalı release (opsiyonel)
-
-Settings → Secrets and variables → Actions:
-
-| Secret | Açıklama |
-|---|---|
-| `KEYSTORE_B64` | Keystore'un base64 hâli |
-| `STORE_PASSWORD` | Keystore şifresi |
-| `KEY_ALIAS` | Anahtar takma adı |
-| `KEY_PASSWORD` | Anahtar şifresi |
-
-Secret'ler varsa imzalı release de derlenir; yoksa release job'ı atlanır, debug yine çıkar.
-
-## Sonraki adım
-
-Efekt motorunu buraya ekle:
-- `app/src/main/java/com/example/lofi/engine/FilmEngine.java` → LUT + `processRow()`
-- `engine/Noise.java` → deterministik value noise
-- `engine/FilmStock.java` → film parametreleri
-- `Developer.java` → arkaplan thread havuzu + WakeLock
-
-Her push'ta Actions otomatik yeniden derler.
+© 2026 Eren BOZYER. Tüm hakları saklıdır.
