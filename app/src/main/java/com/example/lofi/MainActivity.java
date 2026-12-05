@@ -60,6 +60,10 @@ public class MainActivity extends Activity {
 
     private volatile Camera camera;
     private int cameraId = -1;
+    /** startPreview() başarılıysa true; önizleme durdurulunca/bitince false. */
+    private volatile boolean previewRunning;
+    /** Her kamera açılışında artar; eski yakalama geri çağrılarını ayırt eder. */
+    private int cameraSession;
     private SurfaceView preview;
     private TextView filmName;
     private TextView sourceChip;
@@ -89,6 +93,7 @@ public class MainActivity extends Activity {
         preview.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
+                previewRunning = false;
                 openCamera();
             }
 
@@ -645,56 +650,141 @@ public class MainActivity extends Activity {
     private void openCamera() {
         if (camera != null) return;
         if (!hasCameraPermission()) return;
+        if (preview == null) return;
 
         try {
             cameraId = findBackCamera();
-            camera = cameraId >= 0 ? Camera.open(cameraId) : Camera.open();
+            Camera opened = cameraId >= 0 ? Camera.open(cameraId) : Camera.open();
+            if (opened == null) {
+                setStatus(getString(R.string.status_no_camera));
+                return;
+            }
 
-            Camera.Parameters params = camera.getParameters();
+            camera = opened;
+            cameraSession++;
+            configureCamera(opened);
+            startPreviewSafely();
+        } catch (Exception e) {
+            Log.e(TAG, "Kamera açılamadı", e);
+            releaseBrokenCamera();
+            String detail = e.getMessage() == null ? e.toString() : e.getMessage();
+            setStatus(getString(R.string.status_camera_error, detail));
+        }
+    }
 
-            Camera.Size picture = choosePictureSize(params.getSupportedPictureSizes());
-            if (picture != null) params.setPictureSize(picture.width, picture.height);
+    private void releaseBrokenCamera() {
+        cameraSession++;
+        previewRunning = false;
+        Camera broken = camera;
+        camera = null;
+        if (broken != null) {
+            try { broken.release(); } catch (Exception ignored) { }
+        }
+    }
 
-            Camera.Size previewSize = choosePreviewSize(params.getSupportedPreviewSizes());
-            if (previewSize != null) params.setPreviewSize(previewSize.width, previewSize.height);
+    /**
+     * Kamera parametrelerini uygular. Seçilen fotoğraf/önizleme boyutu cihaz
+     * tarafından reddedilirse desteklenen boyutları 12 MP sınırıyla tek tek
+     * dener; hiçbiri olmazsa kamera varsayılanlarıyla devam eder.
+     */
+    private void configureCamera(Camera cam) {
+        int orientation = computeDisplayOrientation();
+        try {
+            cam.setDisplayOrientation(orientation);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Görüntü yönü ayarlanamadı", e);
+        }
 
+        Camera.Parameters base;
+        try {
+            base = cam.getParameters();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Kamera parametreleri okunamadı", e);
+            return;
+        }
+
+        List<Camera.Size> pictureSizes = null;
+        List<Camera.Size> previewSizes = null;
+        try { pictureSizes = base.getSupportedPictureSizes(); }
+        catch (RuntimeException e) { Log.w(TAG, "Fotoğraf boyutları okunamadı", e); }
+        try { previewSizes = base.getSupportedPreviewSizes(); }
+        catch (RuntimeException e) { Log.w(TAG, "Önizleme boyutları okunamadı", e); }
+
+        Camera.Size picture = choosePictureSize(pictureSizes);
+        Camera.Size previewSize = choosePreviewSize(previewSizes);
+
+        if (tryApplyParameters(cam, base, picture, previewSize, orientation)) return;
+
+        // İlk kombinasyon reddedildi: desteklenen her fotoğraf boyutunu dene.
+        if (pictureSizes != null) {
+            for (Camera.Size size : pictureSizes) {
+                if (size == null) continue;
+                if ((long) size.width * size.height > 12000000L) continue;
+                if (picture != null && size.width == picture.width
+                        && size.height == picture.height) {
+                    continue; // zaten denendi
+                }
+                Camera.Parameters candidate;
+                try {
+                    candidate = cam.getParameters();
+                } catch (RuntimeException e) {
+                    continue;
+                }
+                // Önizleme boyutunu değiştirmeyerek çakışan kombinasyonlardan kaçın.
+                if (tryApplyParameters(cam, candidate, size, null, orientation)) return;
+            }
+        }
+
+        // Son çare: kamera varsayılan parametreleriyle devam et.
+        try {
+            Camera.Parameters fallback = cam.getParameters();
+            fallback.setJpegQuality(95);
+            fallback.setRotation(orientation);
+            cam.setParameters(fallback);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Kamera varsayılan parametrelerle ayarlanamadı", e);
+        }
+    }
+
+    private boolean tryApplyParameters(Camera cam, Camera.Parameters params,
+                                       Camera.Size picture, Camera.Size previewSize,
+                                       int orientation) {
+        try {
+            if (previewSize != null) {
+                params.setPreviewSize(previewSize.width, previewSize.height);
+            }
+            if (picture != null) {
+                params.setPictureSize(picture.width, picture.height);
+            }
             params.setJpegQuality(95);
             List<String> focusModes = params.getSupportedFocusModes();
             if (focusModes != null
                     && focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)) {
                 params.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE);
             }
-
-            Camera.CameraInfo info = new Camera.CameraInfo();
-            Camera.getCameraInfo(cameraId >= 0 ? cameraId : 0, info);
-            int degrees = getWindowManager().getDefaultDisplay().getRotation() * 90;
-            int result;
-            if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
-                result = (info.orientation + degrees) % 360;
-                result = (360 - result) % 360;
-            } else {
-                result = (info.orientation - degrees + 360) % 360;
-            }
-            camera.setDisplayOrientation(result);
-            params.setRotation(result);
-
-            try {
-                camera.setParameters(params);
-            } catch (RuntimeException ignored) {
-                // Bazı cihazlar seçilen kombinasyonu reddeder; varsayılanlarla devam et.
-            }
-
-            camera.setPreviewDisplay(preview.getHolder());
-            camera.startPreview();
-        } catch (Exception e) {
-            Log.e(TAG, "Kamera açılamadı", e);
-            if (camera != null) {
-                try { camera.release(); } catch (Exception ignored) { }
-                camera = null;
-            }
-            String detail = e.getMessage() == null ? e.toString() : e.getMessage();
-            setStatus(getString(R.string.status_camera_error, detail));
+            params.setRotation(orientation);
+            cam.setParameters(params);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Kamera parametreleri uygulanamadı", e);
+            return false;
         }
+    }
+
+    private int computeDisplayOrientation() {
+        Camera.CameraInfo info = new Camera.CameraInfo();
+        try {
+            Camera.getCameraInfo(cameraId >= 0 ? cameraId : 0, info);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Kamera bilgisi okunamadı", e);
+            return 0;
+        }
+        int degrees = getWindowManager().getDefaultDisplay().getRotation() * 90;
+        if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
+            int result = (info.orientation + degrees) % 360;
+            return (360 - result) % 360;
+        }
+        return (info.orientation - degrees + 360) % 360;
     }
 
     private int findBackCamera() {
@@ -756,24 +846,74 @@ public class MainActivity extends Activity {
     }
 
     private void releaseCamera() {
-        if (camera != null) {
-            try { camera.stopPreview(); } catch (Exception ignored) { }
-            try { camera.setPreviewCallback(null); } catch (Exception ignored) { }
-            try { camera.release(); } catch (Exception ignored) { }
-            camera = null;
+        // Oturum numarasını artır; eski yakalama geri çağrıları yeni oturuma
+        // ait görünmesin.
+        cameraSession++;
+        previewRunning = false;
+        Camera cam = camera;
+        camera = null;
+        if (cam != null) {
+            try { cam.stopPreview(); } catch (Exception ignored) { }
+            try { cam.setPreviewCallback(null); } catch (Exception ignored) { }
+            try { cam.release(); } catch (Exception ignored) { }
         }
         // Kamera oturumu bitti; eski bir yakalama geri çağrısı kalan olsa bile
         // yeni oturumun deklanşörünü kilitlemesin.
         busy = false;
     }
 
-    private void restartPreview() {
-        if (camera == null || isFinishing()) return;
-        try {
-            camera.startPreview();
-        } catch (Exception ignored) {
-            // Yüzey henüz hazır değilse surfaceCreated yeniden dener.
+    /**
+     * Önizlemeyi yalnızca kamera ve geçerli bir yüzey varken başlatır.
+     * Başarı durumunu {@link #previewRunning} bayrağına yansıtır.
+     */
+    private boolean startPreviewSafely() {
+        Camera cam = camera;
+        if (cam == null || preview == null) {
+            previewRunning = false;
+            return false;
         }
+        SurfaceHolder holder = preview.getHolder();
+        if (holder == null || holder.getSurface() == null
+                || !holder.getSurface().isValid()) {
+            previewRunning = false;
+            return false;
+        }
+        if (!previewRunning) {
+            try {
+                cam.setPreviewDisplay(holder);
+            } catch (Exception e) {
+                Log.w(TAG, "Önizleme yüzeyi ayarlanamadı", e);
+            }
+        }
+        try {
+            cam.startPreview();
+            previewRunning = true;
+            return true;
+        } catch (Exception e) {
+            previewRunning = false;
+            Log.w(TAG, "startPreview başarısız", e);
+            return false;
+        }
+    }
+
+    private void restartPreview() {
+        if (camera == null || isFinishing()) {
+            previewRunning = false;
+            return;
+        }
+        startPreviewSafely();
+    }
+
+    /** Başarısız bir takePicture sonrası önizlemeyi yeniden kurar. */
+    private boolean recoverPreviewForRetry(Camera shotCamera, int shotSession) {
+        if (camera != shotCamera || cameraSession != shotSession) return false;
+        previewRunning = false;
+        try {
+            camera.stopPreview();
+        } catch (Exception ignored) {
+            // Zaten durmuş olabilir.
+        }
+        return startPreviewSafely();
     }
 
     // ------------------------------------------------------------------
@@ -796,66 +936,116 @@ public class MainActivity extends Activity {
             return;
         }
 
+        final Camera shotCamera = camera;
+        final int shotSession = cameraSession;
+        final FilmLibrary.Entry shotRecipe = recipe;
+        final FilmLibrary lib = library;
+        final long seed = System.currentTimeMillis() * SEED_FACTOR;
+
         busy = true;
         setStatus(getString(R.string.status_shooting));
 
-        final FilmLibrary.Entry shotRecipe = recipe;
-        final FilmLibrary lib = library;
-        final Camera shotCamera = camera;
-        final long seed = System.currentTimeMillis() * SEED_FACTOR;
-
+        boolean started;
         try {
-            try { camera.stopPreview(); } catch (Exception ignored) { }
-
-            camera.takePicture(null, null, (data, cam) -> {
-                if (data == null) {
-                    runOnUiThread(() -> {
-                        if (camera != shotCamera) return;
-                        busy = false;
-                        setStatus(getString(R.string.status_no_frame));
-                        restartPreview();
-                    });
-                    return;
-                }
-
-                // Vizörü hemen geri getir; kayıt arka planda sürsün.
-                runOnUiThread(() -> {
-                    if (camera == shotCamera) restartPreview();
-                });
-
-                try {
-                    ShotProcessor.process(getApplicationContext(), data, shotRecipe, lib, seed,
-                            (ok, message) -> runOnUiThread(() -> {
-                                // Kamera oturumu değiştiyse eski kaydın sonucu
-                                // yeni çekimin durumunu ezmesin.
-                                if (camera != shotCamera) return;
-                                busy = false;
-                                String text = message;
-                                if (text == null || text.trim().isEmpty()) {
-                                    text = getString(ok
-                                            ? R.string.saved_default
-                                            : R.string.save_failed_default);
-                                }
-                                setStatus(text);
-                                Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show();
-                                restartPreview();
-                            }));
-                } catch (Exception e) {
-                    Log.e(TAG, "Fotoğraf işlenemedi", e);
-                    runOnUiThread(() -> {
-                        if (camera != shotCamera) return;
-                        busy = false;
-                        setStatus(getString(R.string.save_failed_default));
-                        restartPreview();
-                    });
-                }
-            });
+            started = beginCapture(shotCamera, shotSession, shotRecipe, lib, seed);
         } catch (Exception e) {
+            Log.e(TAG, "Çekim başlatılamadı", e);
+            started = false;
+        }
+
+        if (!started && camera == shotCamera && cameraSession == shotSession) {
+            // Tüm denemeler başarısız: UI'yı kilitleme, anlaşılır bir durum göster.
             busy = false;
-            String detail = e.getMessage() == null ? e.toString() : e.getMessage();
-            setStatus(getString(R.string.shoot_error, detail));
+            setStatus(getString(R.string.shoot_error, getString(R.string.status_no_frame)));
             restartPreview();
         }
+    }
+
+    /**
+     * Önizleme çalışırken takePicture çağırır. Önizleme durmuşsa önce
+     * startPreview dener; takePicture RuntimeException atarsa önizlemeyi
+     * yeniden kurup en fazla bir kez daha dener.
+     *
+     * @return takePicture çağrısı başarıyla yapıldıysa true
+     */
+    private boolean beginCapture(Camera shotCamera, int shotSession,
+                                 FilmLibrary.Entry shotRecipe, FilmLibrary lib, long seed) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (camera != shotCamera || cameraSession != shotSession) return false;
+
+            if (!previewRunning && !startPreviewSafely()) {
+                // Yüzey geçici olarak hazırsız olabilir; bir kez yeniden dene.
+                if (attempt == 0 && recoverPreviewForRetry(shotCamera, shotSession)) {
+                    continue;
+                }
+                return false;
+            }
+
+            try {
+                shotCamera.takePicture(null, null,
+                        createPictureCallback(shotCamera, shotSession, shotRecipe, lib, seed));
+                // takePicture önizlemeyi durdurur; geri çağrı yeniden başlatacak.
+                previewRunning = false;
+                return true;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "takePicture başarısız (deneme " + (attempt + 1) + ")", e);
+                previewRunning = false;
+                if (attempt == 0) {
+                    if (!recoverPreviewForRetry(shotCamera, shotSession)) return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    private Camera.PictureCallback createPictureCallback(final Camera shotCamera,
+            final int shotSession, final FilmLibrary.Entry shotRecipe,
+            final FilmLibrary lib, final long seed) {
+        return (data, cam) -> {
+            if (data == null) {
+                runOnUiThread(() -> {
+                    if (camera != shotCamera || cameraSession != shotSession) return;
+                    busy = false;
+                    setStatus(getString(R.string.status_no_frame));
+                    restartPreview();
+                });
+                return;
+            }
+
+            // Vizörü hemen geri getir; kayıt arka planda sürsün.
+            runOnUiThread(() -> {
+                if (camera == shotCamera && cameraSession == shotSession) restartPreview();
+            });
+
+            try {
+                ShotProcessor.process(getApplicationContext(), data, shotRecipe, lib, seed,
+                        (ok, message) -> runOnUiThread(() -> {
+                            // Kamera oturumu değiştiyse eski kaydın sonucu
+                            // yeni çekimin durumunu ezmesin.
+                            if (camera != shotCamera || cameraSession != shotSession) return;
+                            busy = false;
+                            String text = message;
+                            if (text == null || text.trim().isEmpty()) {
+                                text = getString(ok
+                                        ? R.string.saved_default
+                                        : R.string.save_failed_default);
+                            }
+                            setStatus(text);
+                            Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show();
+                            restartPreview();
+                        }));
+            } catch (Exception e) {
+                Log.e(TAG, "Fotoğraf işlenemedi", e);
+                runOnUiThread(() -> {
+                    // Oturum değiştiyse releaseCamera zaten busy=false yaptı;
+                    // yeni oturumun bayrağını ezme.
+                    if (camera != shotCamera || cameraSession != shotSession) return;
+                    busy = false;
+                    setStatus(getString(R.string.save_failed_default));
+                    restartPreview();
+                });
+            }
+        };
     }
 
     // ------------------------------------------------------------------
