@@ -1,0 +1,28 @@
+# Version History
+
+Her push için tek satır: **tarih · commit · çok kısa değişiklik · döküman durumu.**
+Yeni bir kayıt: en üste eklenir, commit mesajı `[skip ci]` içeriyorsa döküman işareti buna göre konur.
+
+**İşaretler**
+- ✅ — Bu push'ta sistem dökümanları güncellendi (parantezde hangisi).
+- ⚠️ — Kod değişti, döküman aynı push'ta güncellenmedi; sonraki bir push'ta işlendi (hangisi olduğu yazılı).
+- — — Saf bugfix / iskelet işi; döküman güncellemesi gerekmedi.
+
+| Tarih | Commit | Değişiklik (kısa) | Döküman |
+|---|---|---|---|
+| 2026-12-06 | `6153df9` | Dökümanlar yeni Activity/galeri/filtre/performansa göre güncellendi | ✅ `AGENTS.md` + `docs/*` |
+| 2026-12-06 | `6c50db7` | Çekim hızlandı; dahili galeri + aranabilir film seçici | ⚠️ → `6153df9` |
+| 2026-12-05 | `5c156f8` | AI brief altyapısı: PRD, Design System, Architecture, AGENTS | ✅ 4 dosya oluşturuldu |
+| 2026-12-05 | `e81660f` | README mağaza sayfası; olmayan LUT vaadi kaldırıldı | ✅ `README.md` |
+| 2026-12-05 | `c1773ca` | `TakePicture failed` düzeltmesi (preview kontrolü + retry) | — bugfix |
+| 2026-12-05 | `a507c98` | README geri alma (kapsam dışı alt ajan değişikliği) | ✅ `README.md` |
+| 2026-12-05 | `00bfedb` | Rulo kaldırıldı; anında ORIG + LOFI kaydı; yeni arayüz | ⚠️ → `e81660f`, `6153df9` |
+| 2026-12-05 | `4b28999` | `Roll.toJson` — `JSONException` imzası | — bugfix |
+| 2026-12-05 | `29259c9` | Kamera → rulo → lab → galeri akışı | ⚠️ → sonraki dökümanlar |
+| 2026-12-05 | `581058e` | 515 film kataloğu + `.cube` LUT altyapısı | ⚠️ → `6153df9` |
+| 2026-12-04 | `ede7d4c` | `LICENSE` eklendi | — telif README'de |
+| 2026-12-04 | `97a443a` | `hueMix` matrisi düzeltildi (beyaza kırpma sorunu) | — bugfix |
+| 2026-12-03 | `945158d` | Lambda için `final` yerel değişken düzeltmesi | — bugfix |
+| 2026-12-03 | `2e58094` | Film motoru: Noise, WhiteBalance, FilmStock, FilmEngine, Developer | ⚠️ → `6153df9` |
+| 2026-12-03 | `964353f` | Lofi adlandırması: paket, proje, artifact isimleri | ✅ `README.md` |
+| 2026-12-02 | `dccd009` | İlk build iskeleti (Gradle wrapper, GitHub Actions) | ✅ `README.md` (sonradan mağaza sayfası) |

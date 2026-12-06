@@ -13,10 +13,11 @@
 
 ## 03 General Rules
 - Tüm görevler alt ajanlara verilir; orkestratör kod yazmaz, yalnızca yönlendirir ve doğrular.
-- Alt ajanlar ana proje dosyalarını değiştirmez: `README.md`, `LICENSE`, `AndroidManifest.xml`, `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`, `gradle/*`, `.github/*`, kök `AGENTS.md`.
+- Alt ajanlar ana proje dosyalarını değiştirmez: `README.md`, `LICENSE`, `VERSION_HISTORY.md`, `AndroidManifest.xml`, `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`, `gradle/*`, `.github/*`, kök `AGENTS.md`.
 - Görev kapsamı dışındaki dosyalara dokunulmaz.
 - Alt ajanlar commit/push/build çalıştırmaz; bunları yalnızca orkestratör yapar.
 - Gereksiz build/push yapılmaz; döküman-only değişikliklerde commit mesajına `[skip ci]` eklenir.
+- Her push'tan önce orkestratör `VERSION_HISTORY.md` dosyasına en üste TEK satır ekler: tarih, commit, çok kısa değişiklik ve döküman durumu (✅ güncellendi / ⚠️ sonraki push'ta işlendi / — gerekmedi). Alt ajanlar bu dosyaya yazmaz.
 - `README.md` kullanıcı/mağaza odaklıdır; build/CI geliştirici bilgisi README'ye yazılmaz (ARCHITECTURE.md'de durur).
 - PRD'de olmayan özellik eklenmez; "Out of Scope" maddelerine dokunulmaz.
 - Mevcut bileşenleri yeniden kullan; gereksiz dosya oluşturma.
