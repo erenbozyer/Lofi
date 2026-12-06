@@ -5,16 +5,23 @@ package com.example.lofi.engine;
  *
  * Kurulum (constructor): 256 elemanlı ton LUT'u, sıcaklık/tint, doygunluk,
  * gren, halation ve bloom için düşük çözünürlüklü bulanık haritalar bir kez üretilir.
- * processRow(): her satırı sırayla işler; sadece tablo lookup + bilinear yapar.
+ * Ayrıca pahalı işlemler önceden tabloya alınır: kanal LUT'ları, vignette
+ * çarpanı, gren lattice satırları ve bilinear örnekleme koordinatları.
+ * processRow(): her satırı işler; iç döngüde pow/sqrt/hash yerine tablo okuması yapar.
  */
 public final class FilmEngine {
 
+    /** Vignette eğrisinin örnek sayısı (0..1 arası, doğrusal interpolasyon). */
+    private static final int VIG_STEPS = 1024;
+
     private static final float[] S2L = new float[257];
+    private static final float[] BYTE2F = new float[256];
     static {
         for (int i = 0; i <= 256; i++) {
             float c = i / 255f;
             S2L[i] = c <= 0.04045f ? c / 12.92f : (float) Math.pow((c + 0.055) / 1.055, 2.4);
         }
+        for (int i = 0; i < 256; i++) BYTE2F[i] = i / 255f;
     }
 
     private static float srgbToLin(float v) {
@@ -49,17 +56,6 @@ public final class FilmEngine {
         return 1f - (float) Math.pow((1f - x) * 2f, p) * 0.5f;
     }
 
-    private static float bilinear(float[] m, int w, int h, float x, float y) {
-        x = Math.max(0f, Math.min(w - 1f, x));
-        y = Math.max(0f, Math.min(h - 1f, y));
-        int x0 = (int) x, y0 = (int) y;
-        int x1 = Math.min(x0 + 1, w - 1), y1 = Math.min(y0 + 1, h - 1);
-        float fx = x - x0, fy = y - y0;
-        float a = m[y0 * w + x0], b = m[y0 * w + x1];
-        float c = m[y1 * w + x0], d = m[y1 * w + x1];
-        return (b - a) * fx + a + (c - a) * fy + (a - b - c + d) * fx * fy;
-    }
-
     private static void blurLine(float[] src, int start, int stride, int length, int radius, float[] tmp) {
         int window = radius * 2 + 1;
         float sum = 0f;
@@ -80,12 +76,76 @@ public final class FilmEngine {
         }
     }
 
+    /** Önceden hesaplanmış bilinear örnekleme (koordinatlar zaten kırpılmıştır). */
+    private static float bilinearAt(float[] m, int stride,
+                                    int x0, int x1, float fx,
+                                    int y0, int y1, float fy) {
+        int r0 = y0 * stride, r1 = y1 * stride;
+        float a = m[r0 + x0], b = m[r0 + x1];
+        float c = m[r1 + x0], d = m[r1 + x1];
+        return (b - a) * fx + a + (c - a) * fy + (a - b - c + d) * fx * fy;
+    }
+
+    /**
+     * Bir gren/noise katmanı: hücre boyutu, tohum ve x ekseni lattice
+     * koordinatları kurulumda hesaplanır.
+     */
+    private static final class NoiseLayer {
+        final float cell;
+        final int seed;
+        final int[] x0;
+        final float[] sx;
+        /** Gerekli lattice sütun sayısı (x0+1 indeksini de kapsar). */
+        final int cells;
+
+        NoiseLayer(float cell, int seed, int width) {
+            this.cell = cell;
+            this.seed = seed;
+            int last = (int) Math.floor((width - 1) / cell);
+            if (last < 0) last = 0;
+            this.cells = last + 2;
+            this.x0 = new int[width];
+            this.sx = new float[width];
+            for (int x = 0; x < width; x++) {
+                float fx = x / cell;
+                int i = (int) Math.floor(fx);
+                x0[x] = i;
+                float t = fx - i;
+                sx[x] = t * t * (3f - 2f * t);
+            }
+        }
+    }
+
+    /** İş parçacığı başına geçici satır tamponları (paralel bantlar için). */
+    private static final class Scratch {
+        final float[] grain;
+        final float[] chromaR, chromaG, chromaB;
+        final float[] latA, latB;
+        final float[] lutOut = new float[3];
+
+        Scratch(int width, int lattice, boolean chroma) {
+            grain = new float[width];
+            if (chroma) {
+                chromaR = new float[width];
+                chromaG = new float[width];
+                chromaB = new float[width];
+            } else {
+                chromaR = chromaG = chromaB = null;
+            }
+            latA = new float[lattice];
+            latB = new float[lattice];
+        }
+    }
+
     // --- kurulumdan üretilen alanlar ---
     private final FilmStock film;
     private final int width, height;
     private final int seed;
     private final float amount;
     private final float[] lut = new float[256];
+    private final float[] lutR = new float[256];
+    private final float[] lutG = new float[256];
+    private final float[] lutB = new float[256];
     private final float[] shadow, hiTint, colorSep;
     private final boolean hasHueMix;
     private float tempR, tempB, tintG, tintRB, satMul, vib;
@@ -96,6 +156,23 @@ public final class FilmEngine {
     private final float[] midLuma;
     private final int gw, gh;
     private final float[] halMap, bloomR, bloomG, bloomB;
+
+    // Satır başına sabit kalan örnekleme koordinatları
+    private final int[] midX0, midX1, mapX0, mapX1;
+    private final float[] midFx, mapFx;
+
+    // Vignette: x katkısı ve eğri tablosu
+    private final float[] vigX, vigCurve;
+
+    // Gren katmanları ve iş parçacığı başına tampon
+    private final NoiseLayer grainLo, grainHi;
+    private final NoiseLayer chromaLo, chromaMid, chromaHi;
+    private final boolean grainActive, chromaActive;
+    private final int latticeSize;
+    private final ThreadLocal<Scratch> scratch;
+
+    // Ucuz atlama bayrakları (etkisiz aşamaları piksel döngüsünden çıkarır)
+    private final boolean satActive, sepActive, fadeActive, shadowActive, hiTintActive;
 
     /** İsteğe bağlı 3B LUT: renk aşamasından sonra, gren/halation'dan önce uygulanır. */
     private volatile Lut3D lut3d;
@@ -178,13 +255,26 @@ public final class FilmEngine {
 
         hasHueMix = !stock.mono && !isIdentity(stock.hueMix);
 
+        // Kanal başına LUT: sıcaklık/tint çarpımı kurulumda yapılır (piksel başına 4 çarpma eksilir).
+        for (int i = 0; i < 256; i++) {
+            lutR[i] = lut[i] * tempR * tintRB;
+            lutG[i] = lut[i] * tintG;
+            lutB[i] = lut[i] * tempB * tintRB;
+        }
+
+        satActive = satMul != 1f || vib != 0f;
+        sepActive = colorSep[0] != 1f || colorSep[1] != 1f || colorSep[2] != 1f;
+        fadeActive = fadeMul != 1f || fadeAdd != 0f;
+        shadowActive = shadow[0] != 0f || shadow[1] != 0f || shadow[2] != 0f;
+        hiTintActive = hiTint[0] != 1f || hiTint[1] != 1f || hiTint[2] != 1f;
+
         // Keskinlik için bulanık luma haritası
         mw = Math.max(1, tw);
         mh = Math.max(1, th);
         midLuma = new float[mw * mh];
         for (int i = 0; i < mw * mh; i++) {
             int p = thumb[i];
-            midLuma[i] = luma(((p >> 16) & 255) / 255f, ((p >> 8) & 255) / 255f, (p & 255) / 255f);
+            midLuma[i] = luma(BYTE2F[(p >> 16) & 255], BYTE2F[(p >> 8) & 255], BYTE2F[p & 255]);
         }
         boxBlur(midLuma, mw, mh, Math.max(1, Math.round(Math.max(mw, mh) * 0.0025f)), 2);
 
@@ -224,6 +314,80 @@ public final class FilmEngine {
         boxBlur(bloomR, gw, gh, bloomRadius, 3);
         boxBlur(bloomG, gw, gh, bloomRadius, 3);
         boxBlur(bloomB, gw, gh, bloomRadius, 3);
+
+        // Bilinear koordinatları: x ekseni kurulumda, y ekseni satır başında hazırlanır.
+        midX0 = new int[w];
+        midX1 = new int[w];
+        midFx = new float[w];
+        for (int x = 0; x < w; x++) {
+            float p = mw * ((x + 0.5f) / w) - 0.5f;
+            if (p < 0f) p = 0f; else if (p > mw - 1) p = mw - 1;
+            int i = (int) p;
+            midX0[x] = i;
+            midX1[x] = Math.min(i + 1, mw - 1);
+            midFx[x] = p - i;
+        }
+        mapX0 = new int[w];
+        mapX1 = new int[w];
+        mapFx = new float[w];
+        for (int x = 0; x < w; x++) {
+            float p = gw * ((x + 0.5f) / w) - 0.5f;
+            if (p < 0f) p = 0f; else if (p > gw - 1) p = gw - 1;
+            int i = (int) p;
+            mapX0[x] = i;
+            mapX1[x] = Math.min(i + 1, gw - 1);
+            mapFx[x] = p - i;
+        }
+
+        // Vignette eğrisi: pow(d, 1.3) piksel başına hesaplanmaz.
+        if (vigAmt > 0f) {
+            vigX = new float[w];
+            for (int x = 0; x < w; x++) {
+                float v = ((x + 0.5f) / w - 0.5f) * 2f;
+                vigX[x] = 0.5f * v * v;
+            }
+            vigCurve = new float[VIG_STEPS + 1];
+            for (int i = 0; i <= VIG_STEPS; i++) {
+                float d = (float) i / VIG_STEPS;
+                vigCurve[i] = 1f - vigAmt * (float) Math.pow(d, 1.3);
+            }
+        } else {
+            vigX = null;
+            vigCurve = null;
+        }
+
+        // Gren katmanları: lattice satırları kurulumda koordinatlandırılır.
+        if (grainAmp != 0f) {
+            grainLo = new NoiseLayer(grainCell, seed, w);
+            grainHi = new NoiseLayer(grainCell * 0.5f, seed + 1, w);
+            if (grainChroma > 0f) {
+                float cell2 = grainCell * 1.3f;
+                chromaLo = new NoiseLayer(cell2, seed + 11, w);
+                chromaMid = new NoiseLayer(cell2, seed + 12, w);
+                chromaHi = new NoiseLayer(cell2, seed + 13, w);
+            } else {
+                chromaLo = chromaMid = chromaHi = null;
+            }
+        } else {
+            grainLo = grainHi = chromaLo = chromaMid = chromaHi = null;
+        }
+        grainActive = grainLo != null;
+        chromaActive = chromaLo != null;
+
+        int lattice = grainActive ? Math.max(grainLo.cells, grainHi.cells) : 1;
+        if (chromaActive) {
+            lattice = Math.max(lattice, Math.max(chromaLo.cells,
+                    Math.max(chromaMid.cells, chromaHi.cells)));
+        }
+        latticeSize = lattice;
+        final boolean chromaOn = chromaActive;
+        final int scratchLattice = latticeSize;
+        scratch = new ThreadLocal<Scratch>() {
+            @Override
+            protected Scratch initialValue() {
+                return new Scratch(w, scratchLattice, chromaOn);
+            }
+        };
     }
 
     private static boolean isIdentity(float[][] m) {
@@ -242,44 +406,109 @@ public final class FilmEngine {
 
     /** Bir satırı işler: src ve dst aynı dizi olabilir. */
     public void processRow(int y, int[] src, int[] dst) {
-        float fy = y + 0.5f;
-        float ny = fy / height;
-        float midY = mh * ny - 0.5f;
-        float lowY = gh * ny - 0.5f;
-        float sy = (ny - 0.5f) * 2f;
-        float[] lutOut = lut3d == null ? null : new float[3];
+        processRow(y, src, 0, dst, 0);
+    }
 
-        for (int x = 0; x < width; x++) {
-            int p = src[x];
-            float r0 = ((p >> 16) & 255) / 255f;
-            float g0 = ((p >> 8) & 255) / 255f;
-            float b0 = (p & 255) / 255f;
-            float nx = (x + 0.5f) / width;
+    /** Aynı satırı bir int[] tamponun verilen ofsetinden yerinde işler. */
+    public void processRow(int y, int[] pixels, int offset) {
+        processRow(y, pixels, offset, pixels, offset);
+    }
+
+    private void processRow(int y, int[] src, int srcOff, int[] dst, int dstOff) {
+        final boolean mono = film.mono;
+        final boolean doGrain = grainActive;
+        final boolean doChroma = chromaActive;
+        final boolean hasHue = hasHueMix;
+        final boolean doSat = satActive;
+        final boolean doSep = sepActive;
+        final boolean doFade = fadeActive;
+        final boolean doShadow = shadowActive;
+        final boolean doHiTint = hiTintActive;
+        final boolean doSharp = sharpAmt != 0f;
+        final boolean doHal = halAmt > 0f;
+        final boolean doBloom = bloomAmt > 0f;
+        final boolean doVig = vigCurve != null;
+
+        final float[] lutR = this.lutR, lutG = this.lutG, lutB = this.lutB;
+        final float[] mid = midLuma, halM = halMap;
+        final float[] bR = bloomR, bG = bloomG, bB = bloomB;
+        final float fadeM = fadeMul, fadeA = fadeAdd;
+        final float sharp = sharpAmt, hal = halAmt, bloom = bloomAmt;
+        final float grainA = grainAmp, chromaAmt = grainChroma;
+        final float s0 = shadow[0], s1 = shadow[1], s2 = shadow[2];
+        final float t0 = hiTint[0], t1 = hiTint[1], t2 = hiTint[2];
+        final float cs0 = colorSep[0], cs1 = colorSep[1], cs2 = colorSep[2];
+        final float sMul = satMul, vibAmt = vib;
+        final float[][] h = hasHue ? film.hueMix : null;
+        final int mwL = mw, mhL = mh, gwL = gw, ghL = gh;
+        final int[] mx0 = midX0, mx1 = midX1, px0 = mapX0, px1 = mapX1;
+        final float[] mfx = midFx, pfx = mapFx;
+        final float[] vx = vigX, vc = vigCurve;
+        final int widthL = width;
+
+        final Lut3D l3 = lut3d;
+        final boolean doLut = l3 != null;
+
+        float ny = (y + 0.5f) / height;
+
+        float midYf = mhL * ny - 0.5f;
+        if (midYf < 0f) midYf = 0f; else if (midYf > mhL - 1) midYf = mhL - 1;
+        int mY0 = (int) midYf;
+        int mY1 = Math.min(mY0 + 1, mhL - 1);
+        float mFy = midYf - mY0;
+
+        float lowYf = ghL * ny - 0.5f;
+        if (lowYf < 0f) lowYf = 0f; else if (lowYf > ghL - 1) lowYf = ghL - 1;
+        int lY0 = (int) lowYf;
+        int lY1 = Math.min(lY0 + 1, ghL - 1);
+        float lFy = lowYf - lY0;
+
+        float sy = (ny - 0.5f) * 2f;
+        float vigY = 0.5f * sy * sy;
+
+        Scratch s = scratch.get();
+        if (doGrain) prepareGrainRow(y, s);
+        float[] lutOut = doLut ? s.lutOut : null;
+
+        for (int x = 0; x < widthL; x++) {
+            int p = src[srcOff + x];
+            int ri = (p >> 16) & 255;
+            int gi = (p >> 8) & 255;
+            int bi = p & 255;
+            float r0 = BYTE2F[ri];
+            float g0 = BYTE2F[gi];
+            float b0 = BYTE2F[bi];
 
             float r, g, b;
-            if (film.mono) {
+            if (mono) {
                 float v = lutAt(0.42f * r0 + 0.46f * g0 + 0.12f * b0);
                 r = g = b = v;
             } else {
-                r = lut[(p >> 16) & 255] * tempR * tintRB;
-                g = lut[(p >> 8) & 255] * tintG;
-                b = lut[p & 255] * tempB * tintRB;
+                r = lutR[ri];
+                g = lutG[gi];
+                b = lutB[bi];
 
-                float yv = luma(r, g, b);
-                float spread = Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b));
-                float sat = satMul * (vib * (1f - Math.min(1f, spread * 1.5f)) + 1f);
-                if (sat < 0f) sat = 0f;
-                r = (r - yv) * sat + yv;
-                g = (g - yv) * sat + yv;
-                b = (b - yv) * sat + yv;
+                if (doSat || doSep) {
+                    // Orijinaldeki tek luma değeri hem doygunluk hem renk ayrımı
+                    // için kullanılır; ayrı ayrı hesaplanmaz.
+                    float yv = luma(r, g, b);
+                    if (doSat) {
+                        float spread = Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b));
+                        float sat = sMul * (vibAmt * (1f - Math.min(1f, spread * 1.5f)) + 1f);
+                        if (sat < 0f) sat = 0f;
+                        r = (r - yv) * sat + yv;
+                        g = (g - yv) * sat + yv;
+                        b = (b - yv) * sat + yv;
+                    }
+                    if (doSep) {
+                        float sep = (1f - yv * 0.75f * yv) * 0.7f;
+                        r = r * ((cs0 - 1f) * sep + 1f);
+                        g = g * ((cs1 - 1f) * sep + 1f);
+                        b = b * ((cs2 - 1f) * sep + 1f);
+                    }
+                }
 
-                float sep = (1f - yv * 0.75f * yv) * 0.7f;
-                r = r * ((colorSep[0] - 1f) * sep + 1f);
-                g = g * ((colorSep[1] - 1f) * sep + 1f);
-                b = b * ((colorSep[2] - 1f) * sep + 1f);
-
-                if (hasHueMix) {
-                    float[][] h = film.hueMix;
+                if (hasHue) {
                     float nr = h[0][0] * r + h[0][1] * g + h[0][2] * b;
                     float ng = h[1][0] * r + h[1][1] * g + h[1][2] * b;
                     float nb = h[2][0] * r + h[2][1] * g + h[2][2] * b;
@@ -288,91 +517,148 @@ public final class FilmEngine {
             }
 
             // İsteğe bağlı 3B LUT (renk dönüşümü)
-            if (lut3d != null) {
-                lut3d.sample(clamp01(r), clamp01(g), clamp01(b), lutOut);
+            if (doLut) {
+                l3.sample(clamp01(r), clamp01(g), clamp01(b), lutOut);
                 r = lutOut[0];
                 g = lutOut[1];
                 b = lutOut[2];
             }
 
             // Fade
-            r = r * fadeMul + fadeAdd;
-            g = g * fadeMul + fadeAdd;
-            b = b * fadeMul + fadeAdd;
+            if (doFade) {
+                r = r * fadeM + fadeA;
+                g = g * fadeM + fadeA;
+                b = b * fadeM + fadeA;
+            }
 
             // Gölge ve vurgu renk tonları
             float l = clamp01(luma(r, g, b));
-            if (!film.mono) {
-                float sw = (1f - l) * (1f - l);
-                r += shadow[0] * sw; g += shadow[1] * sw; b += shadow[2] * sw;
-                float hw = l * l;
-                r *= (hiTint[0] - 1f) * hw + 1f;
-                g *= (hiTint[1] - 1f) * hw + 1f;
-                b *= (hiTint[2] - 1f) * hw + 1f;
+            if (!mono) {
+                if (doShadow) {
+                    float sw = (1f - l) * (1f - l);
+                    r += s0 * sw; g += s1 * sw; b += s2 * sw;
+                }
+                if (doHiTint) {
+                    float hw = l * l;
+                    r *= (t0 - 1f) * hw + 1f;
+                    g *= (t1 - 1f) * hw + 1f;
+                    b *= (t2 - 1f) * hw + 1f;
+                }
             }
 
             // Keskinleştirme (orijinal luma - bulanık luma)
-            if (sharpAmt != 0f) {
-                float sh = (luma(r0, g0, b0) - bilinear(midLuma, mw, mh, mw * nx - 0.5f, midY)) * sharpAmt;
+            if (doSharp) {
+                float blurred = bilinearAt(mid, mwL, mx0[x], mx1[x], mfx[x], mY0, mY1, mFy);
+                float sh = (luma(r0, g0, b0) - blurred) * sharp;
                 r += sh; g += sh; b += sh;
             }
 
             // Film greni: gölgelerde daha yoğun, iki ölçek + opsiyonel kroma
-            float n = Noise.value(x, y, grainCell, seed) * 0.75f
-                    + Noise.value(x, y, grainCell * 0.5f, seed + 1) * 0.45f;
-            float dark = 1f - l;
-            float amp = grainAmp * (1.1f * dark * (float) Math.sqrt(dark) + 0.45f + l * 0.15f);
-            float grain = n * amp;
-            r += grain; g += grain; b += grain;
-            if (grainChroma > 0f) {
-                float cell2 = grainCell * 1.3f;
-                float ca = grainChroma * amp;
-                r += Noise.value(x, y, cell2, seed + 11) * ca;
-                g += Noise.value(x, y, cell2, seed + 12) * ca * 0.6f;
-                b += Noise.value(x, y, cell2, seed + 13) * ca;
+            if (doGrain) {
+                float n = s.grain[x];
+                float dark = 1f - l;
+                float amp = grainA * (1.1f * dark * (float) Math.sqrt(dark) + 0.45f + l * 0.15f);
+                float grain = n * amp;
+                r += grain; g += grain; b += grain;
+                if (doChroma) {
+                    float ca = chromaAmt * amp;
+                    r += s.chromaR[x] * ca;
+                    g += s.chromaG[x] * ca;
+                    b += s.chromaB[x] * ca;
+                }
             }
 
             // Halation
-            float gx = gw * nx - 0.5f;
-            if (halAmt > 0f) {
-                float h = bilinear(halMap, gw, gh, gx, lowY) * halAmt;
-                if (film.mono) {
-                    float m = h * 0.5f;
+            if (doHal) {
+                float hv = bilinearAt(halM, gwL, px0[x], px1[x], pfx[x], lY0, lY1, lFy) * hal;
+                if (mono) {
+                    float m = hv * 0.5f;
                     r += m; g += m; b += m;
                 } else {
-                    r += h;
-                    g += 0.32f * h;
-                    b += 0.1f * h;
+                    r += hv;
+                    g += 0.32f * hv;
+                    b += 0.1f * hv;
                 }
             }
 
             // Bloom (ekran birleştirme)
-            if (bloomAmt > 0f) {
-                float br = bilinear(bloomR, gw, gh, gx, lowY) * bloomAmt;
-                float bg = bilinear(bloomG, gw, gh, gx, lowY) * bloomAmt;
-                float bb = bilinear(bloomB, gw, gh, gx, lowY) * bloomAmt;
+            if (doBloom) {
+                float br = bilinearAt(bR, gwL, px0[x], px1[x], pfx[x], lY0, lY1, lFy) * bloom;
+                float bg = bilinearAt(bG, gwL, px0[x], px1[x], pfx[x], lY0, lY1, lFy) * bloom;
+                float bb = bilinearAt(bB, gwL, px0[x], px1[x], pfx[x], lY0, lY1, lFy) * bloom;
                 r = 1f - (1f - clamp01(r)) * (1f - br);
                 g = 1f - (1f - clamp01(g)) * (1f - bg);
                 b = 1f - (1f - clamp01(b)) * (1f - bb);
             }
 
-            // Vignette
-            if (vigAmt > 0f) {
-                float d = (sx2(nx) + sy * sy) * 0.5f;
-                float v = 1f - vigAmt * (float) Math.pow(d, 1.3);
+            // Vignette: önceden hesaplanmış eğri tablosu
+            if (doVig) {
+                float d = vx[x] + vigY;
+                if (d > 1f) d = 1f;
+                float pos = d * VIG_STEPS;
+                int vi = (int) pos;
+                if (vi >= VIG_STEPS) vi = VIG_STEPS - 1;
+                float v = vc[vi] + (vc[vi + 1] - vc[vi]) * (pos - vi);
                 r *= v; g *= v; b *= v;
             }
 
             // Orijinal ile karıştır
-            dst[x] = 0xFF000000
+            dst[dstOff + x] = 0xFF000000
                     | (to8(r0 + (r - r0) * amount) << 16)
                     | (to8(g0 + (g - g0) * amount) << 8)
                     | to8(b0 + (b - b0) * amount);
         }
     }
 
-    private static float sx2(float nx) {
-        float v = (nx - 0.5f) * 2f;
-        return v * v;
+    /**
+     * Gren satırını tek geçişte hazırlar: lattice hash'leri satır başına
+     * bir kez hesaplanır, piksel başına yalnızca interpolasyon kalır.
+     */
+    private void prepareGrainRow(int y, Scratch s) {
+        fillNoise(grainLo, y, 0.75f, s.grain, s, true);
+        fillNoise(grainHi, y, 0.45f, s.grain, s, false);
+        if (chromaActive) {
+            fillNoise(chromaLo, y, 1f, s.chromaR, s, true);
+            fillNoise(chromaMid, y, 0.6f, s.chromaG, s, true);
+            fillNoise(chromaHi, y, 1f, s.chromaB, s, true);
+        }
+    }
+
+    private void fillNoise(NoiseLayer layer, int y, float weight,
+                           float[] dest, Scratch s, boolean overwrite) {
+        final int len = layer.cells;
+        final float cell = layer.cell;
+        final int y0 = (int) (y / cell);
+        final float ty = (float) y / cell - y0;
+        final float sy = ty * ty * (3f - 2f * ty);
+
+        final float[] a = s.latA, b = s.latB;
+        final int seedL = layer.seed;
+        for (int c = 0; c < len; c++) a[c] = Noise.hash(c, y0, seedL);
+        for (int c = 0; c < len; c++) b[c] = Noise.hash(c, y0 + 1, seedL);
+
+        final int[] x0 = layer.x0;
+        final float[] sxA = layer.sx;
+        if (overwrite) {
+            for (int x = 0; x < width; x++) {
+                int i = x0[x];
+                float sx = sxA[x];
+                float h00 = a[i], h10 = a[i + 1];
+                float h01 = b[i], h11 = b[i + 1];
+                float v = (h10 - h00) * sx + h00 + (h01 - h00) * sy
+                        + (h00 - h10 - h01 + h11) * sx * sy;
+                dest[x] = v * weight;
+            }
+        } else {
+            for (int x = 0; x < width; x++) {
+                int i = x0[x];
+                float sx = sxA[x];
+                float h00 = a[i], h10 = a[i + 1];
+                float h01 = b[i], h11 = b[i + 1];
+                float v = (h10 - h00) * sx + h00 + (h01 - h00) * sy
+                        + (h00 - h10 - h01 + h11) * sx * sy;
+                dest[x] += v * weight;
+            }
+        }
     }
 }

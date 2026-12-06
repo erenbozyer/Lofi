@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/gallery_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/lofi_bg">
+
+    <view
+        class="com.example.lofi.GalleryActivity$PinchListView"
+        android:id="@+id/gallery_list"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:cacheColorHint="@android:color/transparent"
+        android:clipToPadding="false"
+        android:divider="@null"
+        android:dividerHeight="0dp"
+        android:listSelector="@android:color/transparent"
+        android:paddingLeft="16dp"
+        android:paddingTop="160dp"
+        android:paddingRight="44dp"
+        android:paddingBottom="120dp"
+        android:scrollbars="none" />
+
+    <LinearLayout
+        android:id="@+id/gallery_top"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:layout_marginLeft="18dp"
+        android:layout_marginRight="18dp"
+        android:background="@drawable/bg_top_bar"
+        android:orientation="vertical"
+        android:paddingLeft="20dp"
+        android:paddingTop="18dp"
+        android:paddingRight="20dp"
+        android:paddingBottom="16dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="sans-serif-medium"
+            android:letterSpacing="0.18"
+            android:text="@string/gallery_eyebrow"
+            android:textColor="@color/lofi_amber"
+            android:textSize="10sp" />
+
+        <TextView
+            android:id="@+id/gallery_top_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
+            android:maxLines="1"
+            android:text="@string/gallery_button"
+            android:textColor="@color/lofi_cream"
+            android:textSize="20sp" />
+
+        <TextView
+            android:id="@+id/gallery_top_scope"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/gallery_scope_loading"
+            android:textColor="@color/lofi_text_secondary"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/gallery_empty"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center"
+        android:paddingLeft="32dp"
+        android:paddingRight="32dp"
+        android:text="@string/gallery_empty"
+        android:textColor="@color/lofi_text_secondary"
+        android:textSize="13sp"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:id="@+id/gallery_bottom"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_bottom_scrim"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingLeft="40dp"
+        android:paddingTop="28dp"
+        android:paddingRight="40dp"
+        android:paddingBottom="24dp">
+
+        <TextView
+            android:id="@+id/gallery_pinch_hint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:letterSpacing="0.02"
+            android:text="@string/gallery_pinch_hint"
+            android:textColor="@color/lofi_text_muted"
+            android:textSize="10sp" />
+
+        <FrameLayout
+            android:id="@+id/gallery_filter"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_secondary_button">
+
+            <View
+                android:id="@+id/gallery_filter_thumb"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="start"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_chip" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/gallery_filter_original"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:letterSpacing="0.06"
+                    android:text="@string/gallery_filter_original"
+                    android:textColor="@color/lofi_cream"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/gallery_filter_all"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:letterSpacing="0.06"
+                    android:text="@string/gallery_filter_all"
+                    android:textColor="@color/lofi_cream"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/gallery_filter_film"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:letterSpacing="0.06"
+                    android:text="@string/gallery_filter_film"
+                    android:textColor="@color/lofi_cream"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </FrameLayout>
+    </LinearLayout>
+</FrameLayout>

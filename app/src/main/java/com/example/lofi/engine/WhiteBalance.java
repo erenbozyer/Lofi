@@ -53,6 +53,40 @@ public final class WhiteBalance {
         return new float[]{gain(avg / sr, 0.36f), gain(avg / sg, 0.36f), gain(avg / sb, 0.36f)};
     }
 
+    /** Kazançlar etkisiz (1,1,1) ise true. */
+    public static boolean isIdentity(float[] g) {
+        return g[0] == 1f && g[1] == 1f && g[2] == 1f;
+    }
+
+    /**
+     * 0..255 kanal değerlerini kazanca eşleyen 768 elemanlı tablo üretir.
+     * Aynı yuvarlama kuralı {@link #apply} ile birebir aynıdır.
+     */
+    public static int[] lut(float[] g) {
+        int[] t = new int[768];
+        for (int c = 0; c < 256; c++) {
+            t[c] = channel((int) (c * g[0] + 0.5f));
+            t[256 + c] = channel((int) (c * g[1] + 0.5f));
+            t[512 + c] = channel((int) (c * g[2] + 0.5f));
+        }
+        return t;
+    }
+
+    /** Kazanç tablosunu bir int[] ARGB satırına uygular. */
+    public static void applyLut(int[] px, int offset, int count, int[] lut) {
+        for (int i = offset; i < offset + count; i++) {
+            int p = px[i];
+            px[i] = (p & 0xFF000000)
+                    | (lut[(p >> 16) & 255] << 16)
+                    | (lut[256 + ((p >> 8) & 255)] << 8)
+                    | lut[512 + (p & 255)];
+        }
+    }
+
+    private static int channel(int v) {
+        return v > 255 ? 255 : (v < 0 ? 0 : v);
+    }
+
     /** Kazançları bir int[] ARGB satırına uygular. */
     public static void apply(int[] px, int offset, int count, float[] g) {
         if (g[0] == 1f && g[1] == 1f && g[2] == 1f) return;

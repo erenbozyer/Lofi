@@ -18,14 +18,17 @@ import java.util.concurrent.Executors;
 
 /**
  * Arkaplan efekt hattı.
- * Referans uygulamadakiyle aynı mimari: WakeLock'lu "lab" thread'i,
- * 2-4 parçalı ExecutorService havuzu, 64 satırlık bantlar, CountDownLatch.
+ * WakeLock'lu "lab" thread'i, CPU sayısına göre 2-6 parçalı ExecutorService
+ * havuzu, 64 satırlık bantlar, CountDownLatch.
+ *
+ * <p>Bantlar bitmap'ten bir kez okunur, dizi içinde yerinde işlenir ve
+ * tekrar bitmap'e yazılır; satır başına kopyalama yapılmaz.</p>
  */
 public final class Developer {
 
     private static final String TAG = "LofiDeveloper";
     private static final int BAND = 64;
-    private static final int PARTS = Math.max(2, Math.min(4,
+    private static final int PARTS = Math.max(2, Math.min(6,
             Runtime.getRuntime().availableProcessors()));
 
     public interface Listener {
@@ -88,26 +91,33 @@ public final class Developer {
             if (lut != null) engine.setLut3D(lut);
             Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
 
-            // 64 satırlık bantlar, PARTS parçaya bölünüp paralel işlenir
+            // Kazançlar 256'lık kanal tablosuna çevrilir: piksel başına float
+            // çarpma yerine üç tamsayı lookup yapılır.
+            final int[] wbLut = WhiteBalance.lut(gains);
+            final boolean wbIdentity = WhiteBalance.isIdentity(gains);
+
+            // 64 satırlık bantlar, PARTS parçaya bölünüp paralel işlenir.
             for (int y = 0; y < h; y += BAND) {
                 int rows = Math.min(BAND, h - y);
                 int[] band = new int[w * rows];
                 src.getPixels(band, 0, w, 0, y, w, rows);
-                WhiteBalance.apply(band, 0, w * rows, gains);
+                if (!wbIdentity) WhiteBalance.applyLut(band, 0, w * rows, wbLut);
 
                 final int yStart = y;
                 CountDownLatch latch = new CountDownLatch(PARTS);
                 for (int p = 0; p < PARTS; p++) {
                     final int from = rows * p / PARTS;
                     final int to = rows * (p + 1) / PARTS;
+                    final int[] bandRef = band;
                     pool.execute(() -> {
-                        int[] line = new int[w];
-                        for (int r = from; r < to; r++) {
-                            System.arraycopy(band, r * w, line, 0, w);
-                            engine.processRow(yStart + r, line, line);
-                            System.arraycopy(line, 0, band, r * w, w);
+                        try {
+                            for (int r = from; r < to; r++) {
+                                engine.processRow(yStart + r, bandRef, r * w);
+                            }
+                        } finally {
+                            // Bir görev hata/Error ile düşse bile ana thread kilitli kalmasın.
+                            latch.countDown();
                         }
-                        latch.countDown();
                     });
                 }
                 latch.await();

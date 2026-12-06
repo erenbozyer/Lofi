@@ -52,6 +52,7 @@ public class MainActivity extends Activity {
 
     private static final String TAG = "LofiMain";
     private static final int REQ_PERMISSIONS = 7;
+    private static final int REQ_FILM_PICKER = 8;
     private static final String DEFAULT_FILM = "Kodak Portra 400";
     private static final long SEED_FACTOR = 1000003L;
 
@@ -376,25 +377,41 @@ public class MainActivity extends Activity {
             return;
         }
 
-        final List<FilmLibrary.Entry> entries = library.entries();
-        ListView list = new ListView(this);
-        styleList(list);
-        list.setAdapter(new FilmAdapter(entries));
+        Intent intent = new Intent(this, FilmPickerActivity.class);
+        if (recipe != null) {
+            intent.putExtra(FilmPickerActivity.EXTRA_CURRENT_NAME, recipe.name);
+            intent.putExtra(FilmPickerActivity.EXTRA_CURRENT_SOURCE, recipe.source);
+        }
+        startActivityForResult(intent, REQ_FILM_PICKER);
+    }
 
-        AlertDialog.Builder builder = new AlertDialog.Builder(this);
-        builder.setTitle(getString(R.string.film_picker_title, entries.size()));
-        builder.setView(list);
-        builder.setNegativeButton(getString(R.string.close), null);
-        final AlertDialog dialog = builder.create();
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_FILM_PICKER || resultCode != RESULT_OK || data == null) return;
 
-        list.setOnItemClickListener((parent, view, position, id) -> {
-            FilmLibrary.Entry entry = entries.get(position);
-            recipe = entry;
-            updateFilmInfo();
-            setStatus(getString(R.string.next_frame, entry.name));
-            dialog.dismiss();
-        });
-        dialog.show();
+        String name = data.getStringExtra(FilmPickerActivity.EXTRA_SELECTED_NAME);
+        if (name == null || library == null) return;
+
+        // Aynı ad hem XMP hem .cube olarak bulunabildiği için kaynak alanı
+        // varsa onunla eşleştir; yoksa ada göre ilk kaydı kullan.
+        FilmLibrary.Entry chosen = null;
+        String source = data.getStringExtra(FilmPickerActivity.EXTRA_SELECTED_SOURCE);
+        if (source != null) {
+            for (FilmLibrary.Entry candidate : library.entries()) {
+                if (name.equals(candidate.name)
+                        && source.equalsIgnoreCase(candidate.source)) {
+                    chosen = candidate;
+                    break;
+                }
+            }
+        }
+        if (chosen == null) chosen = library.findByName(name);
+        if (chosen == null) return;
+
+        recipe = chosen;
+        updateFilmInfo();
+        setStatus(getString(R.string.next_frame, chosen.name));
     }
 
     private void styleList(ListView list) {
@@ -454,88 +471,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void showGallery() {
-        final List<GalleryItem> items = new ArrayList<>();
-        Cursor cursor = null;
-        try {
-            Uri uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-            String[] projection;
-            String selection;
-            String[] args;
-            if (Build.VERSION.SDK_INT >= 29) {
-                projection = new String[]{
-                        MediaStore.Images.Media._ID,
-                        MediaStore.Images.Media.DISPLAY_NAME,
-                        MediaStore.Images.Media.DATE_ADDED,
-                        MediaStore.Images.Media.RELATIVE_PATH
-                };
-                selection = MediaStore.Images.Media.RELATIVE_PATH + " LIKE ?";
-                args = new String[]{"%Lofi%"};
-            } else {
-                projection = new String[]{
-                        MediaStore.Images.Media._ID,
-                        MediaStore.Images.Media.DISPLAY_NAME,
-                        MediaStore.Images.Media.DATE_ADDED,
-                        MediaStore.Images.Media.DATA
-                };
-                selection = MediaStore.Images.Media.DATA + " LIKE ?";
-                args = new String[]{"%Lofi%"};
-            }
-
-            cursor = getContentResolver().query(uri, projection, selection, args,
-                    MediaStore.Images.Media.DATE_ADDED + " DESC");
-            if (cursor == null) {
-                Toast.makeText(this, R.string.gallery_error, Toast.LENGTH_SHORT).show();
-                return;
-            }
-
-            int idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID);
-            int nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME);
-            int dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED);
-            while (cursor.moveToNext()) {
-                long id = cursor.getLong(idCol);
-                String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
-                long date = dateCol >= 0 ? cursor.getLong(dateCol) : 0L;
-                items.add(new GalleryItem(id, name, date));
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "Galeri sorgusu başarısız", e);
-            Toast.makeText(this, R.string.gallery_error, Toast.LENGTH_SHORT).show();
-            return;
-        } finally {
-            if (cursor != null) cursor.close();
-        }
-
-        if (items.isEmpty()) {
-            Toast.makeText(this, R.string.gallery_empty, Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        ListView list = new ListView(this);
-        styleList(list);
-        list.setAdapter(new GalleryAdapter(items));
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(this);
-        builder.setTitle(getString(R.string.gallery_title, items.size()));
-        builder.setView(list);
-        builder.setNegativeButton(getString(R.string.close), null);
-        final AlertDialog dialog = builder.create();
-
-        list.setOnItemClickListener((parent, view, position, id) -> {
-            GalleryItem item = items.get(position);
-            Uri contentUri = ContentUris.withAppendedId(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, item.id);
-            Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setDataAndType(contentUri, "image/*");
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            try {
-                startActivity(intent);
-            } catch (ActivityNotFoundException | SecurityException e) {
-                Toast.makeText(MainActivity.this, R.string.gallery_open_error,
-                        Toast.LENGTH_SHORT).show();
-            }
-            dialog.dismiss();
-        });
-        dialog.show();
+        startActivity(new Intent(this, GalleryActivity.class));
     }
 
     private final class GalleryAdapter extends BaseAdapter {

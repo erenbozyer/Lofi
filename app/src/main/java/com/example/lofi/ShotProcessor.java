@@ -12,6 +12,7 @@ import com.example.lofi.engine.FilmLibrary;
 import com.example.lofi.engine.FilmStock;
 import com.example.lofi.engine.Lut3D;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -25,6 +26,14 @@ import java.io.OutputStream;
 public final class ShotProcessor {
 
     private static final String TAG = "LofiShot";
+
+    /**
+     * Son çözülen LUT. Aynı film arka arkaya çekildiğinde .cube dosyası
+     * her karede yeniden okunup ayrıştırılmaz.
+     */
+    private static final Object LUT_LOCK = new Object();
+    private static String cachedLutKey;
+    private static Lut3D cachedLut;
 
     public interface Listener {
         void onSaved(boolean ok, String message);
@@ -125,7 +134,7 @@ public final class ShotProcessor {
             Lut3D lut = null;
             if (recipe.isLut()) {
                 if (lib == null) throw new IllegalStateException("Film kataloğu yok");
-                lut = Lut3D.parse(lib.readLut(recipe));
+                lut = obtainLut(lib, recipe);
                 stock = FilmStock.NEUTRAL;
             } else {
                 stock = recipe.stock != null ? recipe.stock : FilmStock.NEUTRAL;
@@ -140,7 +149,8 @@ public final class ShotProcessor {
             // 5) Geçici JPEG'e sıkıştır ve galeriye yayınla.
             File effects = ensureDir(new File(ctx.getFilesDir(), "effects"));
             effectFile = new File(effects, "lofi_" + now + "_" + suffix + ".jpg");
-            try (OutputStream os = new FileOutputStream(effectFile)) {
+            try (OutputStream os = new BufferedOutputStream(
+                    new FileOutputStream(effectFile), 64 * 1024)) {
                 if (!developed.compress(Bitmap.CompressFormat.JPEG, 92, os)) {
                     throw new IllegalStateException("JPEG sıkıştırılamadı");
                 }
@@ -158,6 +168,30 @@ public final class ShotProcessor {
         }
 
         return "Orijinal + efekt galeriye kaydedildi";
+    }
+
+    /**
+     * LUT'u tek sefer çözer ve son seçilen film için bellekte tutar.
+     * Aynı filmle art arda çekimde dosya okuma/ayrıştırma tekrarlanmaz.
+     */
+    private static Lut3D obtainLut(FilmLibrary lib, FilmLibrary.Entry recipe) throws Exception {
+        String key = recipe.lutFile != null
+                ? recipe.lutFile.getAbsolutePath()
+                : recipe.lutAsset;
+        if (key != null) {
+            synchronized (LUT_LOCK) {
+                if (cachedLut != null && key.equals(cachedLutKey)) return cachedLut;
+            }
+        }
+
+        Lut3D parsed = Lut3D.parse(lib.readLut(recipe));
+        if (key != null) {
+            synchronized (LUT_LOCK) {
+                cachedLutKey = key;
+                cachedLut = parsed;
+            }
+        }
+        return parsed;
     }
 
     private static File ensureDir(File dir) throws Exception {

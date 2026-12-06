@@ -28,6 +28,27 @@
     <string name="close">Kapat</string>
     <string name="catalog_not_ready">Katalog yükleniyor…</string>
 
+    <!-- Film seçici ekranı -->
+    <string name="film_picker_eyebrow">LOFI · FİLM SEÇ</string>
+    <string name="film_picker_heading">Film seç</string>
+    <string name="film_picker_search_hint">Film ara · marka veya ad</string>
+    <string name="film_picker_results">%1$d / %2$d film</string>
+    <string name="film_picker_chip">%1$s · %2$d</string>
+    <string name="film_picker_empty">Bu filtrelerle film bulunamadı</string>
+    <string name="film_picker_load_error">Film kataloğu yüklenemedi</string>
+    <string name="film_picker_reset">Sıfırla</string>
+    <string name="film_picker_group_brand">MARKA</string>
+    <string name="film_picker_group_source">KAYNAK</string>
+    <string name="film_picker_group_tone">TON</string>
+    <string name="film_picker_group_effect">EFEKT</string>
+    <string name="film_picker_source_xmp">XMP</string>
+    <string name="film_picker_source_cube">CUBE</string>
+    <string name="film_picker_source_user">USER</string>
+    <string name="film_picker_tone_color">Renkli</string>
+    <string name="film_picker_tone_mono">Siyah-beyaz</string>
+    <string name="film_picker_effect_film">Film stili</string>
+    <string name="film_picker_effect_cinematic">Sinematik</string>
+
     <!-- Galeri -->
     <string name="gallery_title">Galeri · %1$d</string>
     <string name="gallery_empty">Henüz Lofi fotoğrafı yok</string>
@@ -35,6 +56,22 @@
     <string name="gallery_open_error">Fotoğraf açılamadı</string>
     <string name="gallery_untitled">Lofi fotoğrafı</string>
     <string name="gallery_date_unknown">Tarih bilinmiyor</string>
+
+    <!-- Galeri ekranı -->
+    <string name="gallery_eyebrow">LOFI · GALERİ</string>
+    <string name="gallery_filter_original">Orijinal</string>
+    <string name="gallery_filter_all">Hepsi</string>
+    <string name="gallery_filter_film">Film</string>
+    <string name="gallery_scope_day">Gün</string>
+    <string name="gallery_scope_month">Ay</string>
+    <string name="gallery_scope_year">Yıl</string>
+    <string name="gallery_scope_summary">%1$s görünümü · %2$d kare</string>
+    <string name="gallery_scope_loading">Yükleniyor…</string>
+    <string name="gallery_filter_empty">Bu seçimde fotoğraf yok</string>
+    <string name="gallery_pinch_hint">Sıkıştır · gün · ay · yıl</string>
+    <string name="gallery_viewer_close">Kapat</string>
+    <string name="gallery_viewer_meta">%1$s · %2$s</string>
+    <string name="gallery_viewer_counter">%1$d / %2$d</string>
 
     <!-- Çekim sonucu -->
     <string name="saved_default">Orijinal + efektli kaydedildi</string>
