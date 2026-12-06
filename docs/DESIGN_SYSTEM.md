@@ -89,7 +89,7 @@ Durum renkleri:
 - Durum noktası: oval (`bg_dot`), `6dp`.
 - Alt scrim: `0dp`; yalnızca alt yarıda gradyan, üst ucu saydam (`bg_bottom_scrim`).
 - Liste satırları: `0dp`, düz satır; kart bileşeni yok.
-- AlertDialog: platform Material köşe yarıçapı; özel radius tanımı yok.
+- Dialog (varsa): platform Material köşe yarıçapı; film seçici ve galeri tam ekran Activity olduğu için özel dialog köşe yarıçapı yok.
 
 ## 06 Components
 
@@ -102,7 +102,7 @@ Durum renkleri:
 **Film düğmesi**
 - Sol tarafta, kalan genişliğin yarısı, yükseklik `48dp`, sağ boşluk `14dp`.
 - Amber varyant: amber %12 dolgu, `1dp` amber %35 çerçeve, `14sp` amber Medium, ortalı.
-- Ripple amber %30; tıklanınca film seçici dialog açılır.
+- Ripple amber %30; tıklanınca tam ekran `FilmPickerActivity` açılır.
 
 **Galeri düğmesi**
 - Sağ tarafta, aynı ölçü; sol boşluk `14dp`.
@@ -116,12 +116,24 @@ Durum renkleri:
 - Kaynak çipi: pill, `11/5dp` dolgu, amber yazı; içerik XMP / LUT / USER, bilinmiyorsa "—". Çip tıklanabilir değil.
 - Durum satırı: `6dp` amber nokta + `9dp` boşluk + 13sp ikincil metin.
 
-**Film seçici listesi**
-- `AlertDialog` başlığı "Film seç · 515"; `Kapat` düğmesi; dialog zemini `lofi_surface`.
-- `ListView` zemini `lofi_surface`, satır ayırıcı `1dp` `lofi_outline`, basılı satır düz amber %20 selector, hızlı kaydırma açık.
-- Satır: `18/12dp` dolgu, 15sp Medium ad (seçili: "✓ " + amber, değilse krem), sağda `12dp` boşlukla kaynak etiketi.
-- Kaynak etiketi: `10sp` amber, pill çip, `10/4dp` dolgu; XMP / LUT / USER, eksikse "?".
-- Seçim dialogu kapatır ve üst bardaki film adını günceller; sayaç/rulo yok.
+**Film seçici ekranı (`FilmPickerActivity`)**
+- Tam ekran, dikey düzen; zemin `lofi_background`, üstte `lofi_surface` başlık alanı.
+- **Arama alanı:** `filmpicker_search` pill zemini, `1dp` `lofi_outline` çerçeve, `14sp` krem metin; yazarken anlık case-insensitive filtreleme.
+- **Marka çipleri:** `filmpicker_chip` selector; seçili amber %12 dolgu + amber %35 çerçeve, seçilmemiş krem %12 dolgu. Her çipte marka adı + küçük `10sp` ikincil film sayısı (aktif aramaya göre güncellenir).
+- **Üst filtre satırı:** kaynak (XMP / CUBE / USER), ton (renkli / siyah-beyaz) ve efekt türü (film stili / sinematik) çipleri; aynı aile içi OR, aileler arası AND.
+- **Liste:** `lofi_surface` zemin, `1dp` `lofi_outline` ayırıcı, basılı satır amber %20; satır `18/12dp` dolgu, `15sp` krem ad + sağda kaynak etiketi.
+- Filtre yok ve arama boşsa 515 filmin tamamı listelenir; seçim sonucu `RESULT_OK` ile döner ve alt bardaki film adını günceller.
+
+**Galeri ekranı (`GalleryActivity`)**
+- Tam ekran, `lofi_background` zemin; üstte `gallery_top_scrim` gradyanlı başlık, altta kayan amber thumb'lu üç seçenekli slider.
+- **Gruplar:** aynı günün fotoğrafları bir başlık altında toplanır ("05 Aralık 2026"), kare başına tarih/saat `12sp` ikincil metin.
+- **Kapsam:** pinch ile gün → ay → yıl ve tersi; başlıklar ve sayaç anında güncellenir.
+- **Sağ gezinme çubuğu:** ince dikey şerit, gün/ay/yıl işaretleri; dokununca ilgili gruba atlanır, aktif işaret amber.
+- **Alt slider:** sırasıyla **Orijinal**, **Hepsi**, **Film**; Orijinal yalnızca `ORIG_`, Film yalnızca `LOFI_`, Hepsi ikisini gösterir. Varsayılan Hepsi.
+- **Dahili görüntüleyici:** aynı Activity içinde tam ekran; `ScaleGestureDetector` pinch + pan, yatay kaydırma ile önceki/sonraki, geri tuşuyla kapanır. Harici galeri uygulamasına çıkılmaz.
+- **Thumbnail'ler:** arka plan havuzunda decode edilir, `LruCache` ile tutulur; ana thread'de decode yapılmaz.
+- Küçük resim köşelerinde `gallery_tile_scrim` gradyanı; filtrelenmiş boş durumda `10sp` amber bilgi metni gösterilir.
+
 
 **Galeri listesi**
 - Aynı dialog ve liste stili; başlık "Galeri · N".

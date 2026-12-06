@@ -24,10 +24,11 @@ Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden k�
 - **Anlık çift kayıt:** Deklanşör anında kare işlenir; `ORIG_…` (ham) ve `LOFI_…` (efektli) iki görsel galeriye kaydedilir. Rulo, 12 kare sayacı veya laboratuvar beklemesi yoktur.
 - **515 film tarifi:** 451 Lightroom XMP preset + 64 adet 3D `.cube` LUT; Kodak/Fuji klasik stokları, siyah-beyaz ve sinematik görünümler.
 - **Film efekt motoru:** 256 kademeli ton eğrisi, otomatik beyaz denge, sıcaklık/tint, doygunluk+vibrance, gölge/vurgu renk tonlaması, keskinleştirme, deterministik film greni, halation, bloom ve vignette.
-- **3D LUT işleme:** `.cube` LUT'lar trilinear örneklemeyle uygulanır; işlem CPU'da bantlar halinde çok iş parçacıklı çalışır.
-- **Film seçici:** Vizördeki **Film** düğmesiyle 515 tarif taranır; seçilen tarif sonraki çekime uygulanır.
+- **3D LUT işleme:** `.cube` LUT'lar trilinear örneklemeyle uygulanır; LUT bir kez ayrıştırılıp önbelleğe alınır.
+- **Hızlı çekim:** Önceden hesaplanmış ton/vignette eğrileri, gren tablaları, yerinde bant işleme ve WB kazanç lookup'u ile deklanşörden kayda kadar süre minimize edilir.
+- **Aranabilir film seçici:** 515 tarif tam ekran ekranda aranır; marka, kaynak, ton ve efekt türü filtreleri AND mantığıyla birleşir. Seçilen tarif sonraki kareye uygulanır.
 - **Tam ekran vizör ve sade arayüz:** Yarı saydam yuvarlatılmış üst bilgi çubuğu, büyük dairesel deklanşör, ayrı **Film** ve **Galeri** düğmeleri; koyu kahve, krem ve amber tema.
-- **Uygulama içi galeri:** Son çekimler uygulamada görüntülenir; dosyalar Android galerisinde `Pictures/Lofi` altına da kaydedilir.
+- **Dahili galeri ve görüntüleyici:** Fotoğraflar uygulama içinde gün/ay/yıl kapsamında gruplanır, pinch ile yakınlaştırılır, **Orijinal / Hepsi / Film** slider'ı ile süzülür ve dahili tam ekran görüntüleyicide açılır; dosyalar ayrıca `Pictures/Lofi` altına kaydedilir.
 - **Cihazda ve çevrimdışı:** Hesap, bulut ve yükleme yoktur; fotoğraflar sunucuya gönderilmez ve internet olmadan çekim yapılabilir.
 
 ## 06 Out of Scope (for now)

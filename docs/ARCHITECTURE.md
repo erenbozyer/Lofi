@@ -16,8 +16,8 @@ Lofi'nin teknik sözleşmesi. Bu dosya; PRD ve DESIGN_SYSTEM ile birlikte uygula
 ```text
 MainActivity (UI thread)
 ├─ SurfaceView + android.hardware.Camera (legacy)
-├─ Film seçici: AlertDialog + ListView
-└─ Galeri: MediaStore sorgusu + ACTION_VIEW
+├─ Film seçici: FilmPickerActivity (arama + AND filtreler)
+├─ Galeri: GalleryActivity (dahili viewer + gruplama)
         │  takePicture JPEG
         ▼
 ShotProcessor.process()  [thread: shot-processor]
@@ -27,7 +27,7 @@ ShotProcessor.process()  [thread: shot-processor]
 └─ Developer.developSync()
         │
         ▼
-Developer  [thread: lab + ExecutorService 2-4 parça]
+Developer  [thread: lab + ExecutorService 2-6 parça, yerinde bantlar]
 ├─ WhiteBalance: 1/4 önizleme + tüm bantlar
 └─ FilmEngine.processRow()  [64 satırlık bantlar]
         │
@@ -51,7 +51,7 @@ JPEG kalite 92 → GalleryPublisher.publish() → LOFI_…
 | Galeri | `MediaStore` (API 29+), `MediaScannerConnection` (API 28 ve altı) | `Pictures/Lofi` albümü |
 | JSON | `org.json` (`JSONObject`, `JSONArray`) | Film ve LUT kataloğu okuma |
 | Efekt kataloğu | `assets/presets/film_presets.json` (451), `assets/luts/luts.json` + 64 `.cube` | `FilmLibrary` |
-| Eşzamanlılık | `Thread`, `ExecutorService`, `CountDownLatch`, `Handler` | 2-4 parçalı havuz, 64 satırlık bantlar |
+| 2-6 parçalı havuz, 64 satırlık bantlar, yerinde işleme |
 | Dayanıklılık | `PowerManager.PARTIAL_WAKE_LOCK` (`Lofi:lab`) | İşlem boyunca uyanık kalma |
 | Bağımlılık | `com.google.zxing:core:3.5.3` | Gradle'da tanımlı; mevcut Java kaynağında çağrı yok |
 | Backend / veritabanı / auth / analitik | Yok | Tüm durum cihazda ve galeride |
@@ -70,69 +70,76 @@ Lofi/
 │  ├─ build.gradle.kts                # SDK, Java 17, ZXing, release imzası
 │  ├─ proguard-rules.pro
 │  └─ src/main/
-│     ├─ AndroidManifest.xml
+│     ├─ AndroidManifest.xml          # 3 Activity: Main, Gallery, FilmPicker
 │     ├─ assets/
 │     │  ├─ presets/film_presets.json # 451 XMP türevi tarif
 │     │  └─ luts/luts.json + 64 .cube # 3D LUT kataloğu ve dosyaları
 │     ├─ java/com/example/lofi/
-│     │  ├─ MainActivity.java         # UI, kamera, izinler, seçiciler, galeri
-│     │  ├─ ShotProcessor.java        # Tek kare: ORIG + LOFI hattı
+│     │  ├─ MainActivity.java         # Kamera, izinler, vizör, deklanşör, durum satırı
+│     │  ├─ GalleryActivity.java      # Dahili galeri, gruplama, pinch kapsam, slider, viewer
+│     │  ├─ FilmPickerActivity.java   # Arama, kategori/efekt filtreleri, sonuç döndürme
+│     │  ├─ ShotProcessor.java        # Tek kare: ORIG + LOFI hattı, LUT önbelleği
 │     │  ├─ GalleryPublisher.java     # MediaStore / MediaScanner yayını
-│     │  ├─ Developer.java            # WakeLock, WB, thread havuzu, bantlar
+│     │  ├─ Developer.java            # WakeLock, WB lookup, 2-6 parçalı havuz, yerinde bantlar
 │     │  └─ engine/
-│     │     ├─ FilmLibrary.java       # Katalog yükleme ve LUT okuma
+│     │     ├─ FilmLibrary.java       # Katalog yükleme, LUT okuma, isimle arama
 │     │     ├─ FilmStock.java         # Film parametreleri + JSON dönüşümü
-│     │     ├─ FilmEngine.java        # Satır bazlı piksel hattı
+│     │     ├─ FilmEngine.java        # Satır hattı, önceden hesaplanmış eğri/gren tablaları
 │     │     ├─ Lut3D.java             # .cube ayrıştırma + trilinear örnekleme
-│     │     ├─ WhiteBalance.java      # Gri/beyaz denge kazançları
+│     │     ├─ WhiteBalance.java      # Kazançlar + 768'lik lookup tablosu
 │     │     └─ Noise.java             # Deterministik value noise
 │     └─ res/
-│        ├─ drawable/                 # 8 shape/gradient XML
+│        ├─ drawable/                 # Tema + galeri + filmpicker shape XML
+│        ├─ layout/                   # activity_gallery.xml, activity_film_picker.xml
 │        └─ values/                   # colors.xml, strings.xml, styles.xml
-├─ docs/
-│  ├─ PRD.md
-│  ├─ DESIGN_SYSTEM.md
-│  └─ ARCHITECTURE.md                 # Bu dosya
+│  └─ docs/
+│     ├─ PRD.md
+│     ├─ DESIGN_SYSTEM.md
+│     └─ ARCHITECTURE.md              # Bu dosya
+├─ AGENTS.md                          # AI ajan kuralları (kök)
 ├─ gradle/wrapper/                    # gradle-wrapper.jar + .properties
 ├─ build.gradle.kts                   # AGP 8.5.2
 ├─ settings.gradle.kts                # Kök proje: Lofi, modül: app
 ├─ gradle.properties
 ├─ gradlew
 ├─ gradlew.bat
-├─ README.md
+├─ README.md                          # Kullanıcı/mağaza tanıtımı
 └─ LICENSE
 ```
 
-- **`MainActivity`:** Kamera yaşam döngüsü, izin akışı, programatik arayüz, film seçici, galeri sorgusu ve durum satırı. `Film` seçimi yalnızca `recipe` alanını değiştirir.
-- **`ShotProcessor`:** Tek bir JPEG için sırasıyla `ORIG_…` yayını, decode, efekt ve `LOFI_…` yayını. `shot-processor` adlı thread'de çalışır; sonucu `Listener.onSaved` ile UI'ya verir.
+- **`MainActivity`:** Kamera yaşam döngüsü, izin akışı, programatik vizör, deklanşör ve durum satırı. Film ve galeri ekranları ayrı Activity'lere taşındı; `showFilmPicker()` / `showGallery()` yalnızca bunları başlatır.
+- **`FilmPickerActivity`:** Arama + marka/kaynak/ton/efekt filtreleri; aileler arası AND, aile içi OR; kategori sayıları; seçim `selected_film_name` + `selected_film_source` ile döner.
+- **`GalleryActivity`:** MediaStore sorgusu, gün/ay/yıl gruplama, pinch kapsam değişimi, sağ gezinme çubuğu, Orijinal/Hepsi/Film slider'ı ve dahili tam ekran viewer.
+- **`ShotProcessor`:** Tek bir JPEG için sırasıyla `ORIG_…` yayını, decode, efekt ve `LOFI_…` yayını. `shot-processor` thread'inde çalışır; son LUT bir kez parse edilip önbelleğe alınır.
 - **`GalleryPublisher`:** API 29+ için `MediaStore` + `RELATIVE_PATH` + `IS_PENDING`; API 28 ve altı için `Pictures/Lofi` kopyası + `MediaScannerConnection.scanFile`.
-- **`Developer`:** `PARTIAL_WAKE_LOCK`, 1/4 ölçekli önizlemeden `WhiteBalance.gains`, `2-4` parçalı `ExecutorService`, 64 satırlık bantlar ve `CountDownLatch`.
-- **`FilmEngine`:** Kurulumda 256 kademeli ton LUT'u, gren/halation/bloom haritalarını üretir; `processRow` yalnızca tablo okuma, bilinear örnekleme ve piksel aritmetiği yapar.
-- **`FilmLibrary`:** `assets/presets/film_presets.json` ve `assets/luts/luts.json` dosyalarını okur; LUT baytlarını yalnızca çekim anında `readLut` ile yükler.
-- **`docs/`:** PRD, DESIGN_SYSTEM ve bu mimari dosyası. `AGENTS.md` henüz yoktur; dördüncü dosya olarak eklenecektir.
+- **`Developer`:** `PARTIAL_WAKE_LOCK`, 1/4 ölçekli önizlemeden `WhiteBalance.gains` + 768'lik lookup, `2-6` parçalı `ExecutorService`, 64 satırlık bantlar; bantlar `int[]` içinde yerinde işlenir (satır kopyası yok).
+- **`FilmEngine`:** Kurulumda ton LUT'u, 1024 adımlı vignette eğrisi ve gren lattice tablaları üretilir; etkisiz aşamalar atlanır; `processRow` tablo okuma + bilinear + piksel aritmetiği yapar.
+- **`FilmLibrary`:** `assets/presets/film_presets.json` ve `assets/luts/luts.json` dosyalarını okur; `findByName` ile filtre sonuçlarını çözümler.
+- **`docs/` + `AGENTS.md`:** PRD, DESIGN_SYSTEM, ARCHITECTURE ve kökte AI ajan kuralları. Değişikliklerden sonra güncel tutulur.
+
 
 ## 04 Data Flow
 
 1. **Açılış ve katalog:** `MainActivity.onCreate` arayüzü kurar, `loadCatalog()` ile `catalog` thread'inde `FilmLibrary.load(getApplicationContext())` çağırır. `assets/presets/film_presets.json` içindeki 451 tarif ve `assets/luts/luts.json` içindeki 64 `.cube` kaydı kataloğa alınır; `.cube` içeriği çekim anında `Lut3D.parse` ile okunur. UI thread'inde varsayılan tarif seçilir: `Kodak Portra 400` adlı kayıtlardan LUT olanı; LUT yoksa aynı adlı XMP kaydı; hiçbiri yoksa ilk kayıt. Durum "Hazır · deklanşöre bas" olur ve deklanşör açılır.
-2. **Film seçimi:** **Film** düğmesi `showFilmPicker()` çağırır; `AlertDialog` içindeki `ListView` 515 kaydı gösterir. Satıra dokunma `recipe` alanını günceller, durum satırına "Sıradaki kare · `<ad>`" yazar ve dialogu kapatır. Seçim yalnızca sonraki kareyi etkiler.
-3. **Deklanşör:** `shoot()`; `busy`, kamera, katalog ve depolama izni kontrollerinden sonra `seed = System.currentTimeMillis() * 1000003L` üretir. `Camera.takePicture(null, null, callback)` ile JPEG yakalanır. `takePicture` önizlemeyi durdurur; callback içinde UI thread'inde `restartPreview()` çağrılır.
+2. **Film seçimi:** **Film** düğmesi `FilmPickerActivity` ekranını `startActivityForResult` ile açar. Arama anlık uygulanır; marka/kaynak/ton/efekt çipleri aileler arası AND, aile içi OR ile birleşir; her çipte güncel film sayısı gösterilir. Seçim `RESULT_OK` + `selected_film_name`/`selected_film_source` ile döner; `MainActivity.onActivityResult` kataloğu çözümler ve `recipe` alanını günceller.
+3. **Deklanşör:** `shoot()`; `busy`, kamera, katalog ve izin kontrollerinden sonra `seed = System.currentTimeMillis() * 1000003L` üretir. Önizleme çalışmıyorsa `startPreviewSafely()` ile başlatılır, `Camera.takePicture(null, null, callback)` çağrılır; `RuntimeException` durumunda preview yeniden başlatılıp bir kez retry edilir. Eski oturumdan gelen JPEG callback'i yoksayılır.
 4. **Orijinal kaydı:** `Camera.PictureCallback` baytları `ShotProcessor.process(...)` çağrısına verir; işlem yeni `shot-processor` thread'inde sürer. Ham baytlar önce `filesDir/originals/orig_<now>_<seedHex>.jpg` dosyasına yazılır, `GalleryPublisher.publish(...)` ile `ORIG_<now>_<seedHex>.jpg` adıyla `Pictures/Lofi` albümüne gönderilir ve geçici dosya silinir. Yayın `null` dönerse işlem hata verir.
 5. **Efekt üretimi:** Aynı JPEG baytları `BitmapFactory.decodeByteArray` ile çözülür. Kayıt LUT ise `Lut3D.parse(lib.readLut(recipe))` ve `FilmStock.NEUTRAL`; XMP türevi ise `recipe.stock` kullanılır. `Developer.developSync(ctx, bitmap, stock, seed, lut)` çağrılır:
-   - 1/4 ölçekli `Bitmap` üzerinden `WhiteBalance.gains` hesaplanır ve kazançlar tüm karelere uygulanır.
+   - 1/4 ölçekli `Bitmap` üzerinden `WhiteBalance.gains` hesaplanır; kazançlar 768'lik lookup tablosuyla tüm karelere uygulanır.
    - `FilmEngine` ton LUT'u, sıcaklık/tint, doygunluk/vibrance, renk ayrımı ve hue karışımını hazırlar; LUT varsa `setLut3D` ile 3B LUT bağlanır.
-   - Görüntü 64 satırlık bantlara ayrılır; her bant `PARTS` (2-4) parçaya bölünüp `FilmEngine.processRow` ile paralel işlenir.
+   - Görüntü 64 satırlık bantlara ayrılır; her bant `PARTS` (2-6) parçaya bölünüp `FilmEngine.processRow` ile paralel ve **yerinde** işlenir (satır kopyası yok). Son kullanılan LUT bir kez ayrıştırılıp önbelleğe alınır.
    - Satır hattı sırası: ton LUT'u + sıcaklık/tint → doygunluk/vibrance → renk ayrımı/hue → varsa 3B LUT (trilinear) → fade → gölge/vurgu tonu → keskinlik → deterministik gren → halation → bloom → vignette → `strength` ile orijinalle karışım.
    - `PowerManager.PARTIAL_WAKE_LOCK` işlem boyunca tutulur; `ExecutorService` `finally` bloğunda kapatılır.
 6. **Efektli kayıt:** Geliştirilen `Bitmap`, JPEG kalite `92` ile `filesDir/effects/lofi_<now>_<seedHex>.jpg` dosyasına sıkıştırılır; `LOFI_<now>_<seedHex>.jpg` adıyla galeriye yayınlanır. Bitmap'ler geri dönüştürülür, geçici dosya silinir. `Listener.onSaved(ok, message)` UI thread'inde durum satırını ve `Toast`'u günceller, `busy` kapanır, önizleme yeniden başlar.
-7. **Galeri:** **Galeri** düğmesi `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` üzerinden `RELATIVE_PATH LIKE '%Lofi%'` (API 29+) veya `DATA LIKE '%Lofi%'` (API 28 ve altı) sorgusu yapar; sonuçlar `DATE_ADDED DESC` sıralanır. Satıra dokunma `ContentUris.withAppendedId` ile içerik URI'si üretir, `ACTION_VIEW` + `image/*` başlatır ve dialogu kapatır.
+7. **Galeri:** **Galeri** düğmesi `GalleryActivity` ekranını açar. `MediaStore` sorgusu `RELATIVE_PATH LIKE '%Lofi%'` (API 29+) veya `DATA LIKE '%Lofi%'` (API 28 ve altı), sıralama `DATE_ADDED DESC`. `ORIG_` / `LOFI_` ayrımı alt-orta slider ile süzülür; aynı günün kareleri gruplanır, pinch ile gün/ay/yıl kapsamı değişir, sağ çubukla gruba atlanır. Görsele dokunma aynı Activity içinde tam ekran viewer açar; harici `ACTION_VIEW` kullanılmaz.
 
 ## 05 Scalability
 
 - **Katalog genişletme:** Yeni XMP türevi tarif `assets/presets/film_presets.json` içindeki `presets` dizisine, yeni 3D LUT ise `assets/luts/luts.json` kaydı + eşleşen `.cube` dosyası olarak eklenir. `FilmLibrary` ve `FilmStock.fromJson` genel yükleyici olduğu için Java kodu değişmez; yeni alan şeması eklenirse `FilmStock` güncellenir.
-- **Hesaplama ölçeği:** CPU yoğun iş, 64 satırlık bantlar ve `Math.max(2, Math.min(4, availableProcessors()))` parçalı havuzla yapılır. Yeni efektler satır başına bağımsız veya kurulumda önceden hesaplanmış harita olarak eklenmeli; satırlar arasında paylaşılan değiştirilebilir durum yaratılmamalıdır.
+- **Hesaplama ölçeği:** CPU yoğun iş, 64 satırlık bantlar ve `Math.max(2, Math.min(6, availableProcessors()))` parçalı havuzla yapılır. Yeni efektler satır başına bağımsız veya kurulumda önceden hesaplanmış tablo olarak eklenmeli; satırlar arasında paylaşılan değiştirilebilir durum yaratılmamalıdır.
 - **Bellek sınırı:** Tam boy `ARGB_8888` giriş ve çıkış bitmap'leri aynı anda tutulur; 12 MP karede her biri yaklaşık 48 MB'dir. Kamera, destekliyorsa 12 MP'yi aşmayan en büyük fotoğraf boyutunu seçer; 12 MP üstü yalnızca daha küçük boyut yoksa kullanılır. Daha büyük hedefler, düşük RAM'li eski cihazlarda OOM riski taşır.
 - **Kamera sınırı:** `android.hardware.Camera` legacy API'dir; üretici HAL farkları, preview/picture boyutu reddi ve odak modu desteği değişkendir. `configureCamera` desteklenen boyutları sırayla dener, ancak Camera2'nin kontrol, oturum ve performans yetenekleri yoktur. Gelecek sürümde `camera2` geçişi ayrı bir mimari iş olarak ele alınmalıdır.
 - **Güvenilirlik:** `ORIG_…` efekten önce yayınlanır; efekt veya `LOFI_…` yayını başarısız olursa galeride yalnızca orijinal kalır. Süreç ölümü, uygulama arka plana atılması veya yayın hatası için kuyruk/retry yoktur. Gelecekte kalıcı iş kuyruğu, yarım kalan geçici dosya temizliği ve idempotent yeniden deneme eklenmelidir.
 - **Test otomasyonu:** Projede `src/test` veya `src/androidTest` yoktur; CI yalnızca `assembleDebug` ve `assembleRelease` çalıştırır. `Lut3D.parse`, `FilmStock.fromJson`, `WhiteBalance.gains`, `Noise` determinizmi ve `FilmEngine` çıktısı için birim testleri; galeri yayını için instrumentation testleri eklenmelidir.
-- **Kod düzeni:** `MainActivity` tek dosyada UI, kamera, izin ve galeri sorumluluklarını taşır. Yeni özellikler bu sınıfı büyütmeden ayrı yardımcı sınıflara ayrılmalı; mevcut `ShotProcessor` / `Developer` / `GalleryPublisher` sınırları korunmalıdır.
+- **Kod düzeni:** Sorumluluklar `MainActivity` (kamera), `GalleryActivity`, `FilmPickerActivity`, `ShotProcessor`, `Developer`, `GalleryPublisher` ve `engine/` arasında ayrılmıştır. Yeni özellikler bu sınırları büyütmeden eklenmeli; yeni Activity/sınıf eklenince bu dosya ve `AGENTS.md` orkestratör tarafından güncellenmelidir.
 - **Gereksiz yüzey:** `ZXing` bağımlılığı ile `INTERNET` / `ACCESS_WIFI_STATE` izinleri çalışma zamanında kullanılmıyor; QR/barkod veya ağ özelliği eklenmeyecekse kaldırılmalıdır. Bu, APK boyutunu ve izin yüzeyini azaltır.

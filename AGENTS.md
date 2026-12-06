@@ -20,6 +20,7 @@
 - `README.md` kullanıcı/mağaza odaklıdır; build/CI geliştirici bilgisi README'ye yazılmaz (ARCHITECTURE.md'de durur).
 - PRD'de olmayan özellik eklenmez; "Out of Scope" maddelerine dokunulmaz.
 - Mevcut bileşenleri yeniden kullan; gereksiz dosya oluşturma.
+- Yeni Activity/sınıf/özellik eklendiğinde sistem `.md` dosyalarını (`docs/*`, kök `AGENTS.md`) **orkestratör** günceller; alt ajanlar bu dosyalara dokunmaz.
 
 ## 04 Code Guidelines
 - Java 17 kullan; `minSdk 21` ile uyumlu kal.
