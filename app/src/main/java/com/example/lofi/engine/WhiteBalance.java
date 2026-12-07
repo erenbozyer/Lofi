@@ -4,13 +4,28 @@ package com.example.lofi.engine;
 public final class WhiteBalance {
 
     private static final float MIN_GAIN = 0.75f;
-    private static final float MAX_GAIN = 1.35f;
-    private static final float STRENGTH = 0.8f;
+    private static final float MAX_GAIN = 1.15f;
+    private static final float STRENGTH = 0.5f;
+    private static final float FALLBACK_STRENGTH = 0.36f;
+
+    /** Koyu sahnede ikinci WB kazancını 1'e yaklaştıran sahne parlaklığı aralığı. */
+    private static final float DARK_SCENE_LUMA_LOW = 45f;
+    private static final float DARK_SCENE_LUMA_HIGH = 105f;
+    /** Koyu sahnede kazanç gücünün inebileceği alt sınır (1 = tam güç). */
+    private static final float DARK_SCENE_GAIN_FLOOR = 0.45f;
 
     private WhiteBalance() {}
 
     private static float gain(double ratio, float strength) {
         return (float) Math.max(MIN_GAIN, Math.min(MAX_GAIN, ((ratio - 1.0) * strength) + 1.0));
+    }
+
+    /** Sahne ortalaması koyulaştıkça kazanç gücünü 1'e (etkisiz) yaklaştırır. */
+    private static float sceneDamp(float meanLuma) {
+        if (meanLuma >= DARK_SCENE_LUMA_HIGH) return 1f;
+        if (meanLuma <= DARK_SCENE_LUMA_LOW) return DARK_SCENE_GAIN_FLOOR;
+        float t = (meanLuma - DARK_SCENE_LUMA_LOW) / (DARK_SCENE_LUMA_HIGH - DARK_SCENE_LUMA_LOW);
+        return DARK_SCENE_GAIN_FLOOR + (1f - DARK_SCENE_GAIN_FLOOR) * t;
     }
 
     /**
@@ -21,6 +36,7 @@ public final class WhiteBalance {
     public static float[] gains(int[] px, int count) {
         double sr = 0, sg = 0, sb = 0;          // tüm geçerli pikseller
         double nr = 0, ng = 0, nb = 0;          // nötr pikseller
+        double sluma = 0;                       // geçerli piksellerin luma toplamı
         int valid = 0, neutral = 0;
 
         for (int i = 0; i < count; i++) {
@@ -35,6 +51,7 @@ public final class WhiteBalance {
             if (luma < 35 || max > 245) continue;
 
             sr += r; sg += g; sb += b;
+            sluma += luma;
             valid++;
 
             if (max - min < max * 0.3f) {
@@ -43,14 +60,17 @@ public final class WhiteBalance {
             }
         }
 
+        final float damp = sceneDamp(valid > 0 ? (float) (sluma / valid) : 128f);
         if (neutral >= count / 20 && neutral > 0) {
             double avg = (nr + ng + nb) / 3.0;
-            return new float[]{gain(avg / nr, STRENGTH), gain(avg / ng, STRENGTH), gain(avg / nb, STRENGTH)};
+            float strength = STRENGTH * damp;
+            return new float[]{gain(avg / nr, strength), gain(avg / ng, strength), gain(avg / nb, strength)};
         }
         if (valid <= 0) return new float[]{1f, 1f, 1f};
 
         double avg = (sr + sg + sb) / 3.0;
-        return new float[]{gain(avg / sr, 0.36f), gain(avg / sg, 0.36f), gain(avg / sb, 0.36f)};
+        float strength = FALLBACK_STRENGTH * damp;
+        return new float[]{gain(avg / sr, strength), gain(avg / sg, strength), gain(avg / sb, strength)};
     }
 
     /** Kazançlar etkisiz (1,1,1) ise true. */

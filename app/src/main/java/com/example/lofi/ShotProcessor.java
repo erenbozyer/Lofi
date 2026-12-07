@@ -27,6 +27,9 @@ public final class ShotProcessor {
 
     private static final String TAG = "LofiShot";
 
+    /** Efektli JPEG kalitesi: sensör gürültüsünü yeniden sıkıştırmayla artırma. */
+    private static final int EFFECT_JPEG_QUALITY = 95;
+
     /**
      * Son çözülen LUT. Aynı film arka arkaya çekildiğinde .cube dosyası
      * her karede yeniden okunup ayrıştırılmaz.
@@ -151,7 +154,7 @@ public final class ShotProcessor {
             effectFile = new File(effects, "lofi_" + now + "_" + suffix + ".jpg");
             try (OutputStream os = new BufferedOutputStream(
                     new FileOutputStream(effectFile), 64 * 1024)) {
-                if (!developed.compress(Bitmap.CompressFormat.JPEG, 92, os)) {
+                if (!developed.compress(Bitmap.CompressFormat.JPEG, EFFECT_JPEG_QUALITY, os)) {
                     throw new IllegalStateException("JPEG sıkıştırılamadı");
                 }
             }

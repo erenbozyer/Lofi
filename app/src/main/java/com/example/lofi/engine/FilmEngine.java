@@ -8,11 +8,35 @@ package com.example.lofi.engine;
  * Ayrıca pahalı işlemler önceden tabloya alınır: kanal LUT'ları, vignette
  * çarpanı, gren lattice satırları ve bilinear örnekleme koordinatları.
  * processRow(): her satırı işler; iç döngüde pow/sqrt/hash yerine tablo okuması yapar.
+ * Varsayılan 3B LUT yolunda, gren eklemeden önce hafif luma/kroma coring uygulanır.
  */
 public final class FilmEngine {
 
     /** Vignette eğrisinin örnek sayısı (0..1 arası, doğrusal interpolasyon). */
     private static final int VIG_STEPS = 1024;
+
+    /** Hafif denoise: yalnızca bu eşiğin altındaki luma detayı kısılır (0..1). */
+    private static final float DENOISE_EDGE_THRESHOLD = 0.05f;
+    /** Hafif denoise: küçük luma detayının ne kadarı kısılır (0.5 = %50). */
+    private static final float DENOISE_STRENGTH = 0.5f;
+    /** Hafif kroma denoise: 3 komşulu yatay ortalamanın uygulama oranı. */
+    private static final float CHROMA_DENOISE_STRENGTH = 0.35f;
+    /** Kroma denoise: bu eşiğin üstündeki renk farkları (kenarlar) korunur. */
+    private static final float CHROMA_DENOISE_EDGE = 0.08f;
+    /** Film greni genlik ölçeği (eski 0.30 → 0.15). */
+    private static final float GRAIN_AMP_SCALE = 0.15f;
+    /** Grenin gölge ağırlığı: eski 1.1*dark*sqrt(dark) yerine 0.5*dark*dark. */
+    private static final float GRAIN_SHADOW_WEIGHT = 0.5f;
+    private static final float GRAIN_BASE_WEIGHT = 0.45f;
+    private static final float GRAIN_HIGHLIGHT_WEIGHT = 0.15f;
+    /** Kroma greni ölçeği (eski değerin %60'ı). */
+    private static final float CHROMA_GRAIN_SCALE = 0.6f;
+    /** Keskinleştirme ölçeği: HAL JPEG zaten keskin, gürültüyü büyütmeyelim. */
+    private static final float SHARP_SCALE = 0.5f;
+    /** Fade / blackLift / shadowTone şiddet ölçeği (~%35 azaltma). */
+    private static final float FADE_SCALE = 0.65f;
+    private static final float BLACK_LIFT_SCALE = 0.65f;
+    private static final float SHADOW_TONE_SCALE = 0.65f;
 
     private static final float[] S2L = new float[257];
     private static final float[] BYTE2F = new float[256];
@@ -194,7 +218,9 @@ public final class FilmEngine {
         this.seed = (int) (seedLong ^ (seedLong >>> 32));
         this.amount = stock.strength / 100f;
         this.shadow = new float[3];
-        for (int i = 0; i < 3; i++) shadow[i] = (stock.shadowTone[i] / 255f) * 1.3f;
+        for (int i = 0; i < 3; i++) {
+            shadow[i] = (stock.shadowTone[i] / 255f) * 1.3f * SHADOW_TONE_SCALE;
+        }
         this.colorSep = stock.colorSep.clone();
 
         // Rolloff: omuz başlangıcı, dikliği ve eğri kayması
@@ -224,7 +250,7 @@ public final class FilmEngine {
 
         // 256 elemanlı ton LUT'u
         float sStrengthFinal = Math.max(-0.6f, sStrength + (stock.contrast / 100f) * 0.8f);
-        float black = (stock.blackLift / 255f) * 0.9f;
+        float black = (stock.blackLift / 255f) * 0.9f * BLACK_LIFT_SCALE;
         float exposure = (float) Math.pow(2.0, stock.exposureEv + curveOffset);
         for (int i = 0; i < 256; i++) {
             float lin = srgbToLin(i / 255f) * exposure;
@@ -243,12 +269,12 @@ public final class FilmEngine {
         tintRB = stock.tint * 0.0008f + 1f;
         satMul = stock.sat / 100f + 1f;
         vib = stock.vib / 100f;
-        fadeMul = 1f - 0.32f * (stock.fade / 100f);
-        fadeAdd = (stock.fade / 100f) * 0.17f;
-        sharpAmt = Math.max(-0.85f, Math.min(0.6f, (stock.sharp / 100f) * 2.5f));
-        grainAmp = (stock.grain / 100f) * 0.3f;
+        fadeMul = 1f - 0.32f * FADE_SCALE * (stock.fade / 100f);
+        fadeAdd = (stock.fade / 100f) * 0.17f * FADE_SCALE;
+        sharpAmt = Math.max(-0.85f, Math.min(0.6f, (stock.sharp / 100f) * 2.5f)) * SHARP_SCALE;
+        grainAmp = (stock.grain / 100f) * GRAIN_AMP_SCALE;
         grainCell = Math.max(0.6f, (stock.grainSize * Math.max(w, h)) / 1400f);
-        grainChroma = stock.grainChroma;
+        grainChroma = stock.grainChroma * CHROMA_GRAIN_SCALE;
         halAmt = (stock.halation / 100f) * 1.4f;
         bloomAmt = (stock.bloom / 100f) * 1.1f;
         vigAmt = (stock.vignette / 100f) * 1.25f;
@@ -448,6 +474,8 @@ public final class FilmEngine {
 
         final Lut3D l3 = lut3d;
         final boolean doLut = l3 != null;
+        // Hafif luma/kroma denoise yalnızca varsayılan 3B LUT yolunda uygulanır.
+        final boolean doDenoise = doLut && !mono && DENOISE_STRENGTH > 0f;
 
         float ny = (y + 0.5f) / height;
 
@@ -469,6 +497,7 @@ public final class FilmEngine {
         Scratch s = scratch.get();
         if (doGrain) prepareGrainRow(y, s);
         float[] lutOut = doLut ? s.lutOut : null;
+        float prevCr = 0f, prevCb = 0f; // kroma coring için sol komşu
 
         for (int x = 0; x < widthL; x++) {
             int p = src[srcOff + x];
@@ -546,18 +575,57 @@ public final class FilmEngine {
                 }
             }
 
-            // Keskinleştirme (orijinal luma - bulanık luma)
-            if (doSharp) {
+            // Keskinleştirme (orijinal luma - bulanık luma), hafif denoise ile ortak hesap.
+            float detail = 0f;
+            float srcY = 0f;
+            if (doSharp || doDenoise) {
                 float blurred = bilinearAt(mid, mwL, mx0[x], mx1[x], mfx[x], mY0, mY1, mFy);
-                float sh = (luma(r0, g0, b0) - blurred) * sharp;
-                r += sh; g += sh; b += sh;
+                srcY = luma(r0, g0, b0);
+                detail = srcY - blurred;
+                if (doSharp) {
+                    float sh = detail * sharp;
+                    r += sh; g += sh; b += sh;
+                }
+            }
+
+            // Hafif luma coring: küçük detayı yarıya indir, büyük kenarlara dokunma.
+            if (doDenoise && detail > -DENOISE_EDGE_THRESHOLD
+                    && detail < DENOISE_EDGE_THRESHOLD) {
+                float sh = detail * DENOISE_STRENGTH;
+                r -= sh; g -= sh; b -= sh;
+            }
+
+            // Hafif kroma coring: yatay 3 komşu ortalaması; güçlü renk kenarları korunur.
+            if (doDenoise) {
+                int xr = x < widthL - 1 ? x + 1 : x;
+                int pR = src[srcOff + xr];
+                float yR = luma(BYTE2F[(pR >> 16) & 255], BYTE2F[(pR >> 8) & 255], BYTE2F[pR & 255]);
+                float crC = r0 - srcY, cbC = b0 - srcY;
+                float crR = BYTE2F[(pR >> 16) & 255] - yR;
+                float cbR = BYTE2F[pR & 255] - yR;
+                if (x == 0) { prevCr = crC; prevCb = cbC; }
+                float crSm = 0.25f * prevCr + 0.5f * crC + 0.25f * crR;
+                float cbSm = 0.25f * prevCb + 0.5f * cbC + 0.25f * cbR;
+                float crDelta = crSm - crC;
+                float cbDelta = cbSm - cbC;
+                if (crDelta > -CHROMA_DENOISE_EDGE && crDelta < CHROMA_DENOISE_EDGE
+                        && cbDelta > -CHROMA_DENOISE_EDGE && cbDelta < CHROMA_DENOISE_EDGE) {
+                    // Rec.709 kromadan RGB'ye geri; luma korunur.
+                    float dCr = crDelta * CHROMA_DENOISE_STRENGTH;
+                    float dCb = cbDelta * CHROMA_DENOISE_STRENGTH;
+                    r += 1.5748f * dCr;
+                    b += 1.8556f * dCb;
+                    g -= 0.4681f * dCr + 0.1873f * dCb;
+                }
+                prevCr = crC; prevCb = cbC;
             }
 
             // Film greni: gölgelerde daha yoğun, iki ölçek + opsiyonel kroma
             if (doGrain) {
                 float n = s.grain[x];
                 float dark = 1f - l;
-                float amp = grainA * (1.1f * dark * (float) Math.sqrt(dark) + 0.45f + l * 0.15f);
+                float amp = grainA * (GRAIN_SHADOW_WEIGHT * dark * dark
+                        + GRAIN_BASE_WEIGHT + l * GRAIN_HIGHLIGHT_WEIGHT);
                 float grain = n * amp;
                 r += grain; g += grain; b += grain;
                 if (doChroma) {

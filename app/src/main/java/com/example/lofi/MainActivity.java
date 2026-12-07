@@ -7,14 +7,19 @@ import android.content.ActivityNotFoundException;
 import android.content.ContentUris;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.hardware.Camera;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.text.format.DateUtils;
@@ -22,6 +27,7 @@ import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -30,8 +36,10 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -71,6 +79,33 @@ public class MainActivity extends Activity {
     private TextView status;
     private View shutterButton;
 
+    private FrameLayout previewFrame;
+    private FrameLayout previewHolder;
+    private View gridOverlay;
+    private LinearLayout countdownOverlay;
+    private TextView countdownNumber;
+    private TextView zoomLabel;
+    private TextView zoomOutButton;
+    private TextView zoomInButton;
+    private AlertDialog cameraMenu;
+    private LinearLayout cameraMenuContent;
+    private ScrollView cameraMenuScroll;
+
+    private final Handler countdownHandler = new Handler(Looper.getMainLooper());
+    private Runnable countdownRunnable;
+    private boolean countdownActive;
+    private int countdownRemaining;
+
+    /** 1.0 = dijital zoom yok. */
+    private float zoomRatio = 1f;
+    private CameraControls.Ratio aspectRatio = CameraControls.RATIO_4_3;
+    private Camera.Size currentPictureSize;
+    private Camera.Size currentPreviewSize;
+    private int timerSeconds;
+    private int jpegQuality = 95;
+    private boolean gridEnabled;
+    private boolean shutterSoundEnabled = true;
+
     private FilmLibrary library;
     private FilmLibrary.Entry recipe;
     private boolean busy;
@@ -88,6 +123,9 @@ public class MainActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(c(R.color.lofi_bg));
+
+        previewFrame = new FrameLayout(this);
+        previewHolder = new FrameLayout(this);
 
         preview = new SurfaceView(this);
         preview.setKeepScreenOn(true);
@@ -108,12 +146,28 @@ public class MainActivity extends Activity {
                 releaseCamera();
             }
         });
-        root.addView(preview, new FrameLayout.LayoutParams(MP, MP));
+        previewHolder.addView(preview, new FrameLayout.LayoutParams(MP, MP));
+
+        gridOverlay = new GridOverlay();
+        gridOverlay.setVisibility(gridEnabled ? View.VISIBLE : View.GONE);
+        previewHolder.addView(gridOverlay, new FrameLayout.LayoutParams(MP, MP));
+
+        countdownOverlay = buildCountdownOverlay();
+        previewHolder.addView(countdownOverlay,
+                new FrameLayout.LayoutParams(WC, WC, Gravity.CENTER));
+
+        previewFrame.addView(previewHolder, new FrameLayout.LayoutParams(MP, MP));
+        root.addView(previewFrame, new FrameLayout.LayoutParams(MP, MP));
+
+        setupPreviewGestures();
 
         root.addView(buildBottomControls(), bottomParams());
         root.addView(buildTopBar(), topParams());
 
         setContentView(root);
+
+        updatePreviewLayout();
+        updateZoomUi();
 
         loadCatalog();
         requestMissingPermissions();
@@ -158,6 +212,19 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(WC, WC);
         chipLp.leftMargin = dp(12);
         row.addView(sourceChip, chipLp);
+
+        TextView more = text(getString(R.string.camera_more), 20,
+                c(R.color.lofi_cream), medium());
+        more.setGravity(Gravity.CENTER);
+        more.setBackgroundResource(R.drawable.bg_secondary_button);
+        more.setContentDescription(getString(R.string.camera_more_description));
+        more.setClickable(true);
+        more.setFocusable(true);
+        more.setOnClickListener(v -> showCameraMenu());
+        LinearLayout.LayoutParams moreLp =
+                new LinearLayout.LayoutParams(dp(48), dp(48));
+        moreLp.leftMargin = dp(8);
+        row.addView(more, moreLp);
 
         bar.addView(row, new LinearLayout.LayoutParams(MP, WC));
 
@@ -213,7 +280,7 @@ public class MainActivity extends Activity {
         shutter.setClickable(true);
         shutter.setFocusable(true);
         shutter.setContentDescription(getString(R.string.shutter_description));
-        shutter.setOnClickListener(v -> shoot());
+        shutter.setOnClickListener(v -> onShutterPressed());
         shutter.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
@@ -246,7 +313,11 @@ public class MainActivity extends Activity {
         galleryLp.leftMargin = dp(14);
         row.addView(galleryButton, galleryLp);
 
-        bottom.addView(row, new LinearLayout.LayoutParams(MP, WC));
+        bottom.addView(buildZoomRow(), new LinearLayout.LayoutParams(MP, WC));
+
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(MP, WC);
+        rowLp.topMargin = dp(14);
+        bottom.addView(row, rowLp);
 
         TextView hint = text(getString(R.string.save_hint), 11,
                 c(R.color.lofi_text_muted), null);
@@ -258,6 +329,71 @@ public class MainActivity extends Activity {
         bottom.addView(hint, hintLp);
 
         return bottom;
+    }
+
+    private View buildZoomRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+
+        zoomOutButton = zoomButton("−", R.string.camera_zoom_out,
+                () -> applyZoomFactor(1f / 1.5f));
+        zoomInButton = zoomButton("+", R.string.camera_zoom_in,
+                () -> applyZoomFactor(1.5f));
+
+        zoomLabel = text("", 14, c(R.color.lofi_amber), medium());
+        zoomLabel.setGravity(Gravity.CENTER);
+        zoomLabel.setBackgroundResource(R.drawable.bg_chip);
+        zoomLabel.setPadding(dp(14), dp(6), dp(14), dp(6));
+        zoomLabel.setMinWidth(dp(64));
+
+        row.addView(zoomOutButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        LinearLayout.LayoutParams labelLp =
+                new LinearLayout.LayoutParams(WC, WC);
+        labelLp.leftMargin = dp(12);
+        labelLp.rightMargin = dp(12);
+        row.addView(zoomLabel, labelLp);
+        row.addView(zoomInButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        return row;
+    }
+
+    private TextView zoomButton(String glyph, int descriptionRes, Runnable action) {
+        TextView button = text(glyph, 20, c(R.color.lofi_cream), medium());
+        button.setGravity(Gravity.CENTER);
+        button.setBackgroundResource(R.drawable.bg_secondary_button);
+        button.setContentDescription(getString(descriptionRes));
+        button.setClickable(true);
+        button.setFocusable(true);
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
+    private LinearLayout buildCountdownOverlay() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundResource(R.drawable.camera_countdown_bg);
+        box.setPadding(dp(24), dp(20), dp(24), dp(20));
+        box.setVisibility(View.GONE);
+
+        countdownNumber = text("", 48, c(R.color.lofi_cream), medium());
+        countdownNumber.setGravity(Gravity.CENTER);
+        box.addView(countdownNumber, new LinearLayout.LayoutParams(WC, WC));
+
+        TextView cancel = text(getString(R.string.camera_timer_cancel), 12,
+                c(R.color.lofi_cream), medium());
+        cancel.setBackgroundResource(R.drawable.bg_secondary_button);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(dp(20), 0, dp(20), 0);
+        cancel.setClickable(true);
+        cancel.setFocusable(true);
+        cancel.setOnClickListener(v -> cancelCountdown());
+        LinearLayout.LayoutParams cancelLp =
+                new LinearLayout.LayoutParams(WC, dp(48));
+        cancelLp.topMargin = dp(16);
+        box.addView(cancel, cancelLp);
+
+        return box;
     }
 
     private TextView pill(String label, boolean accent) {
@@ -318,6 +454,30 @@ public class MainActivity extends Activity {
         if (shutterButton == null) return;
         shutterButton.setEnabled(ready);
         shutterButton.setAlpha(ready ? 1f : 0.55f);
+    }
+
+    /** Vizörün üzerine 3x3 ızgara çizer; kapalıyken görünmez. */
+    private final class GridOverlay extends View {
+        private final Paint paint = new Paint();
+
+        GridOverlay() {
+            super(MainActivity.this);
+            paint.setColor(c(R.color.lofi_text_muted));
+            paint.setStrokeWidth(dp(1));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int width = getWidth();
+            int height = getHeight();
+            if (width <= 0 || height <= 0) return;
+            for (int i = 1; i <= 2; i++) {
+                float x = width * i / 3f;
+                float y = height * i / 3f;
+                canvas.drawLine(x, 0, x, height, paint);
+                canvas.drawLine(0, y, width, y, paint);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -472,6 +632,7 @@ public class MainActivity extends Activity {
 
     private void showGallery() {
         startActivity(new Intent(this, GalleryActivity.class));
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
     }
 
     private final class GalleryAdapter extends BaseAdapter {
@@ -589,7 +750,7 @@ public class MainActivity extends Activity {
         if (preview == null) return;
 
         try {
-            cameraId = findBackCamera();
+            if (cameraId < 0) cameraId = findBackCamera();
             Camera opened = cameraId >= 0 ? Camera.open(cameraId) : Camera.open();
             if (opened == null) {
                 setStatus(getString(R.string.status_no_camera));
@@ -598,11 +759,17 @@ public class MainActivity extends Activity {
 
             camera = opened;
             cameraSession++;
+            zoomRatio = 1f;
+            applyShutterSound(opened);
             configureCamera(opened);
+            syncCurrentSizes();
             startPreviewSafely();
+            updateZoomUi();
+            if (library != null && recipe != null) setShutterReady(true);
         } catch (Exception e) {
             Log.e(TAG, "Kamera açılamadı", e);
             releaseBrokenCamera();
+            updateZoomUi();
             String detail = e.getMessage() == null ? e.toString() : e.getMessage();
             setStatus(getString(R.string.status_camera_error, detail));
         }
@@ -646,8 +813,9 @@ public class MainActivity extends Activity {
         try { previewSizes = base.getSupportedPreviewSizes(); }
         catch (RuntimeException e) { Log.w(TAG, "Önizleme boyutları okunamadı", e); }
 
-        Camera.Size picture = choosePictureSize(pictureSizes);
-        Camera.Size previewSize = choosePreviewSize(previewSizes);
+        Camera.Size picture = CameraControls.pictureSizeFor(pictureSizes, aspectRatio);
+        if (picture == null) picture = choosePictureSize(pictureSizes);
+        Camera.Size previewSize = choosePreviewSize(previewSizes, aspectRatio);
 
         if (tryApplyParameters(cam, base, picture, previewSize, orientation)) return;
 
@@ -674,7 +842,7 @@ public class MainActivity extends Activity {
         // Son çare: kamera varsayılan parametreleriyle devam et.
         try {
             Camera.Parameters fallback = cam.getParameters();
-            fallback.setJpegQuality(95);
+            fallback.setJpegQuality(jpegQuality);
             fallback.setRotation(orientation);
             cam.setParameters(fallback);
         } catch (RuntimeException e) {
@@ -692,7 +860,7 @@ public class MainActivity extends Activity {
             if (picture != null) {
                 params.setPictureSize(picture.width, picture.height);
             }
-            params.setJpegQuality(95);
+            params.setJpegQuality(jpegQuality);
             List<String> focusModes = params.getSupportedFocusModes();
             if (focusModes != null
                     && focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)) {
@@ -756,10 +924,13 @@ public class MainActivity extends Activity {
         return best;
     }
 
-    private Camera.Size choosePreviewSize(List<Camera.Size> sizes) {
+    private Camera.Size choosePreviewSize(List<Camera.Size> sizes,
+                                          CameraControls.Ratio ratio) {
         if (sizes == null || sizes.isEmpty()) return null;
         DisplayMetrics metrics = getResources().getDisplayMetrics();
-        double target = (double) Math.max(metrics.widthPixels, metrics.heightPixels)
+        double target = ratio != null
+                ? ratio.value
+                : (double) Math.max(metrics.widthPixels, metrics.heightPixels)
                 / Math.max(1, Math.min(metrics.widthPixels, metrics.heightPixels));
 
         Camera.Size best = null;
@@ -768,9 +939,9 @@ public class MainActivity extends Activity {
         for (Camera.Size size : sizes) {
             long pixels = (long) size.width * size.height;
             if (pixels > 1920L * 1080L) continue;
-            double ratio = (double) Math.max(size.width, size.height)
+            double sizeRatio = (double) Math.max(size.width, size.height)
                     / Math.max(1, Math.min(size.width, size.height));
-            double diff = Math.abs(ratio - target);
+            double diff = Math.abs(sizeRatio - target);
             if (best == null || diff < bestDiff - 0.001
                     || (Math.abs(diff - bestDiff) <= 0.001 && pixels > bestPixels)) {
                 best = size;
@@ -781,13 +952,566 @@ public class MainActivity extends Activity {
         return best != null ? best : sizes.get(0);
     }
 
+    private void applyShutterSound(Camera cam) {
+        if (cam == null) return;
+        try {
+            cam.enableShutterSound(shutterSoundEnabled);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Deklanşör sesi ayarlanamadı", e);
+        }
+    }
+
+    private void applyJpegQuality() {
+        Camera cam = camera;
+        if (cam == null || busy) return;
+        try {
+            Camera.Parameters params = cam.getParameters();
+            params.setJpegQuality(jpegQuality);
+            cam.setParameters(params);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "JPEG kalitesi uygulanamadı", e);
+        }
+    }
+
+    /** Seçilen lensi açar; eski kamera güvenli biçimde bırakılır. */
+    private void switchCamera(int id) {
+        if (id == cameraId && camera != null) return;
+        if (busy || countdownActive) return;
+        cameraId = id;
+        releaseCamera();
+        zoomRatio = 1f;
+        openCamera();
+        updateZoomUi();
+    }
+
+    /** Kamera parametrelerindeki gerçek boyutları okuyup vizörü yeniden ölçer. */
+    private void syncCurrentSizes() {
+        Camera cam = camera;
+        if (cam == null) {
+            updatePreviewLayout();
+            return;
+        }
+        try {
+            Camera.Parameters params = cam.getParameters();
+            currentPreviewSize = params.getPreviewSize();
+            currentPictureSize = params.getPictureSize();
+            CameraControls.Ratio actual = CameraControls.ratioFor(currentPictureSize);
+            if (actual != null) aspectRatio = actual;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Kamera boyutları okunamadı", e);
+        }
+        updatePreviewLayout();
+    }
+
+    /**
+     * Fotoğraf oranına göre siyah letterbox'lı bir çerçeve, içine de gerçek
+     * önizleme oranında ortalanmış bir SurfaceView yerleştirir. Böylece farklı
+     * oranlarda görüntü esnetilmez.
+     */
+    private void updatePreviewLayout() {
+        if (previewFrame == null || previewHolder == null) return;
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
+        int screenWidth = Math.max(1, metrics.widthPixels);
+        int screenHeight = Math.max(1, metrics.heightPixels);
+
+        double frameRatio = aspectRatio != null ? aspectRatio.value : 4.0 / 3.0;
+        if (currentPictureSize != null) {
+            double actual = CameraControls.aspectOf(currentPictureSize);
+            if (actual > 0) frameRatio = actual;
+        }
+
+        int frameWidth = screenWidth;
+        int frameHeight = (int) Math.round(screenWidth * frameRatio);
+        if (frameHeight > screenHeight) {
+            frameHeight = screenHeight;
+            frameWidth = (int) Math.round(screenHeight / frameRatio);
+        }
+
+        double previewRatio = currentPreviewSize != null
+                ? CameraControls.aspectOf(currentPreviewSize)
+                : frameRatio;
+        if (previewRatio <= 0) previewRatio = frameRatio;
+
+        int holderWidth = frameWidth;
+        int holderHeight = (int) Math.round(frameWidth * previewRatio);
+        if (holderHeight > frameHeight) {
+            holderHeight = frameHeight;
+            holderWidth = (int) Math.round(frameHeight / previewRatio);
+        }
+
+        previewFrame.setLayoutParams(new FrameLayout.LayoutParams(
+                frameWidth, frameHeight, Gravity.CENTER));
+        previewHolder.setLayoutParams(new FrameLayout.LayoutParams(
+                holderWidth, holderHeight, Gravity.CENTER));
+    }
+
+    private void setupPreviewGestures() {
+        final ScaleGestureDetector detector = new ScaleGestureDetector(this,
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override
+                    public boolean onScale(ScaleGestureDetector gesture) {
+                        if (camera == null || busy) return false;
+                        applyZoomFactor(gesture.getScaleFactor());
+                        return true;
+                    }
+                });
+        preview.setOnTouchListener((v, event) -> {
+            if (camera != null && !busy) detector.onTouchEvent(event);
+            return true;
+        });
+    }
+
+    private void applyZoomFactor(float factor) {
+        if (factor <= 0f || camera == null || busy) return;
+        float max = CameraControls.maxZoomRatio(camera);
+        if (max <= 1.001f) return;
+        float target = zoomRatio * factor;
+        if (target < 1f) target = 1f;
+        if (target > max) target = max;
+        float actual = CameraControls.setZoomRatio(camera, target);
+        if (actual > 0f) {
+            zoomRatio = actual;
+            updateZoomUi();
+        }
+    }
+
+    private void updateZoomUi() {
+        if (zoomLabel != null) {
+            zoomLabel.setText(String.format(Locale.US,
+                    getString(R.string.camera_zoom_value), zoomRatio));
+        }
+        boolean supported = camera != null && CameraControls.isZoomSupported(camera);
+        float max = supported ? CameraControls.maxZoomRatio(camera) : 1f;
+        setZoomButtonState(zoomOutButton, supported && !busy && zoomRatio > 1.001f);
+        setZoomButtonState(zoomInButton, supported && !busy && zoomRatio < max - 0.001f);
+    }
+
+    private void setZoomButtonState(TextView button, boolean enabled) {
+        if (button == null) return;
+        button.setEnabled(enabled);
+        button.setAlpha(enabled ? 1f : 0.4f);
+    }
+
+    /**
+     * Fotoğraf oranını uygular: önizlemeyi durdurur, desteklenen boyutları
+     * seçer ve vizörü yeniden kurar. Kamera kapalıyken yalnızca tercihi saklar.
+     */
+    private boolean applyAspectRatio(CameraControls.Ratio ratio) {
+        if (ratio == null) return false;
+        Camera cam = camera;
+        if (cam == null) {
+            aspectRatio = ratio;
+            updatePreviewLayout();
+            return true;
+        }
+        if (busy) return false;
+
+        Camera.Parameters params;
+        List<Camera.Size> pictureSizes;
+        List<Camera.Size> previewSizes;
+        try {
+            params = cam.getParameters();
+            pictureSizes = params.getSupportedPictureSizes();
+            previewSizes = params.getSupportedPreviewSizes();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Oran için kamera parametreleri okunamadı", e);
+            return false;
+        }
+
+        Camera.Size picture = CameraControls.pictureSizeFor(pictureSizes, ratio);
+        if (picture == null) {
+            setStatus(getString(R.string.camera_ratio_unavailable));
+            return false;
+        }
+        Camera.Size previewSize = CameraControls.previewSizeFor(previewSizes, ratio);
+        if (previewSize == null) previewSize = choosePreviewSize(previewSizes, ratio);
+
+        previewRunning = false;
+        try { cam.stopPreview(); } catch (Exception ignored) { }
+        try {
+            if (previewSize != null) {
+                params.setPreviewSize(previewSize.width, previewSize.height);
+            }
+            params.setPictureSize(picture.width, picture.height);
+            params.setJpegQuality(jpegQuality);
+            cam.setParameters(params);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Oran uygulanamadı", e);
+            setStatus(getString(R.string.camera_ratio_unavailable));
+            startPreviewSafely();
+            return false;
+        }
+
+        aspectRatio = ratio;
+        syncCurrentSizes();
+        startPreviewSafely();
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Kamera menüsü
+    // ------------------------------------------------------------------
+
+    private void showCameraMenu() {
+        if (isFinishing()) return;
+        if (cameraMenu != null && cameraMenu.isShowing()) {
+            cameraMenu.dismiss();
+            return;
+        }
+        cancelCountdown();
+
+        cameraMenuContent = new LinearLayout(this);
+        cameraMenuContent.setOrientation(LinearLayout.VERTICAL);
+        cameraMenuContent.setPadding(dp(24), dp(8), dp(24), dp(8));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(cameraMenuContent);
+        cameraMenuScroll = scroll;
+        fillCameraMenu();
+
+        cameraMenu = new AlertDialog.Builder(this)
+                .setTitle(R.string.camera_menu_title)
+                .setView(scroll)
+                .setNegativeButton(R.string.close, null)
+                .create();
+        cameraMenu.show();
+
+        Window window = cameraMenu.getWindow();
+        if (window != null) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.height = Math.round(getResources().getDisplayMetrics().heightPixels * 0.82f);
+            window.setAttributes(lp);
+        }
+    }
+
+    private void dismissCameraMenu() {
+        if (cameraMenu != null && cameraMenu.isShowing()) cameraMenu.dismiss();
+        cameraMenu = null;
+        cameraMenuContent = null;
+        cameraMenuScroll = null;
+    }
+
+    private void fillCameraMenu() {
+        if (cameraMenuContent == null) return;
+        final ScrollView target = cameraMenuScroll;
+        final int scrollY = target != null ? target.getScrollY() : 0;
+        cameraMenuContent.removeAllViews();
+        addMenuSection(cameraMenuContent, R.string.camera_section_lens,
+                buildLensChips(), true);
+        addMenuSection(cameraMenuContent, R.string.camera_section_ratio,
+                buildRatioChips(), false);
+        addMenuSection(cameraMenuContent, R.string.camera_section_timer,
+                buildTimerChips(), false);
+        addMenuSection(cameraMenuContent, R.string.camera_section_settings,
+                buildSettingsChips(), false);
+        if (target != null) {
+            target.post(() -> target.scrollTo(0, scrollY));
+        }
+    }
+
+    private View buildLensChips() {
+        List<CameraControls.Lens> lenses = CameraControls.lenses();
+        List<TextView> chips = new ArrayList<>();
+        int back = 0;
+        int front = 0;
+        int extra = 2;
+        for (CameraControls.Lens lens : lenses) {
+            final int id = lens.id;
+            String label;
+            if (lens.facing == Camera.CameraInfo.CAMERA_FACING_BACK && back == 0) {
+                label = getString(R.string.camera_lens_main);
+                back++;
+            } else if (lens.facing == Camera.CameraInfo.CAMERA_FACING_FRONT && front == 0) {
+                label = getString(R.string.camera_lens_front);
+                front++;
+            } else {
+                label = getString(R.string.camera_lens_extra, extra++);
+            }
+            chips.add(menuChip(label, id == cameraId, !busy, () -> {
+                switchCamera(id);
+                fillCameraMenu();
+            }));
+        }
+        if (chips.isEmpty()) {
+            return menuEmpty(getString(R.string.camera_lens_none));
+        }
+        return chipRow(chips);
+    }
+
+    private View buildRatioChips() {
+        List<CameraControls.Ratio> supported = null;
+        Camera cam = camera;
+        if (cam != null) {
+            try {
+                List<Camera.Size> sizes = cam.getParameters().getSupportedPictureSizes();
+                List<CameraControls.Ratio> found = CameraControls.supportedRatios(sizes);
+                if (!found.isEmpty()) supported = found;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Desteklenen oranlar okunamadı", e);
+            }
+        }
+
+        List<TextView> chips = new ArrayList<>();
+        for (CameraControls.Ratio ratio : CameraControls.RATIOS) {
+            boolean available = supported == null || supported.contains(ratio);
+            boolean selected = aspectRatio != null
+                    && Math.abs(ratio.value - aspectRatio.value) < 0.001;
+            chips.add(menuChip(getString(ratio.labelRes), selected,
+                    available && !busy, () -> {
+                        if (applyAspectRatio(ratio)) fillCameraMenu();
+                    }));
+        }
+        return chipRow(chips);
+    }
+
+    private View buildTimerChips() {
+        int[] values = { 0, 3, 10 };
+        int[] labels = { R.string.camera_option_off, R.string.camera_timer_3,
+                R.string.camera_timer_10 };
+        List<TextView> chips = new ArrayList<>();
+        for (int i = 0; i < values.length; i++) {
+            final int seconds = values[i];
+            chips.add(menuChip(getString(labels[i]), timerSeconds == seconds, true,
+                    () -> {
+                        timerSeconds = seconds;
+                        fillCameraMenu();
+                    }));
+        }
+        return chipRow(chips);
+    }
+
+    private View buildSettingsChips() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        List<TextView> jpegChips = new ArrayList<>();
+        jpegChips.add(menuChip(getString(R.string.camera_jpeg_85), jpegQuality == 85,
+                !busy, () -> {
+                    jpegQuality = 85;
+                    applyJpegQuality();
+                    fillCameraMenu();
+                }));
+        jpegChips.add(menuChip(getString(R.string.camera_jpeg_95), jpegQuality == 95,
+                !busy, () -> {
+                    jpegQuality = 95;
+                    applyJpegQuality();
+                    fillCameraMenu();
+                }));
+        box.addView(settingsRow(R.string.camera_setting_jpeg,
+                chipRow(jpegChips), true));
+
+        List<TextView> gridChips = new ArrayList<>();
+        gridChips.add(menuChip(getString(R.string.camera_option_off), !gridEnabled,
+                true, () -> {
+                    gridEnabled = false;
+                    setGridEnabled(false);
+                    fillCameraMenu();
+                }));
+        gridChips.add(menuChip(getString(R.string.camera_grid_3x3), gridEnabled,
+                true, () -> {
+                    gridEnabled = true;
+                    setGridEnabled(true);
+                    fillCameraMenu();
+                }));
+        box.addView(settingsRow(R.string.camera_setting_grid,
+                chipRow(gridChips), false));
+
+        List<TextView> soundChips = new ArrayList<>();
+        soundChips.add(menuChip(getString(R.string.camera_option_off),
+                !shutterSoundEnabled, !busy, () -> {
+                    shutterSoundEnabled = false;
+                    applyShutterSound(camera);
+                    fillCameraMenu();
+                }));
+        soundChips.add(menuChip(getString(R.string.camera_option_on),
+                shutterSoundEnabled, !busy, () -> {
+                    shutterSoundEnabled = true;
+                    applyShutterSound(camera);
+                    fillCameraMenu();
+                }));
+        box.addView(settingsRow(R.string.camera_setting_sound,
+                chipRow(soundChips), false));
+
+        return box;
+    }
+
+    private View settingsRow(int labelRes, View chips, boolean first) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        if (!first) {
+            LinearLayout.LayoutParams rowLp =
+                    new LinearLayout.LayoutParams(MP, WC);
+            rowLp.topMargin = dp(12);
+            row.setLayoutParams(rowLp);
+        }
+
+        TextView label = text(getString(labelRes), 11,
+                c(R.color.lofi_text_secondary), null);
+        row.addView(label, new LinearLayout.LayoutParams(MP, WC));
+
+        LinearLayout.LayoutParams chipsLp =
+                new LinearLayout.LayoutParams(MP, WC);
+        chipsLp.topMargin = dp(6);
+        row.addView(chips, chipsLp);
+        return row;
+    }
+
+    private void addMenuSection(LinearLayout parent, int titleRes, View content,
+                                boolean first) {
+        TextView title = text(getString(titleRes), 10,
+                c(R.color.lofi_amber), medium());
+        title.setLetterSpacing(0.18f);
+        LinearLayout.LayoutParams titleLp =
+                new LinearLayout.LayoutParams(MP, WC);
+        titleLp.topMargin = dp(first ? 0 : 20);
+        parent.addView(title, titleLp);
+
+        LinearLayout.LayoutParams contentLp =
+                new LinearLayout.LayoutParams(MP, WC);
+        contentLp.topMargin = dp(8);
+        parent.addView(content, contentLp);
+    }
+
+    private View chipRow(List<TextView> chips) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < chips.size(); i++) {
+            LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(WC, WC);
+            if (i > 0) lp.leftMargin = dp(8);
+            row.addView(chips.get(i), lp);
+        }
+
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setFillViewport(false);
+        scroll.addView(row);
+        return scroll;
+    }
+
+    private TextView menuChip(String label, boolean selected, boolean enabled,
+                              Runnable action) {
+        TextView chip = text(label, 11,
+                selected ? c(R.color.lofi_amber) : c(R.color.lofi_cream), medium());
+        chip.setBackgroundResource(R.drawable.filmpicker_chip);
+        chip.setSelected(selected);
+        chip.setGravity(Gravity.CENTER);
+        chip.setSingleLine(true);
+        chip.setPadding(dp(14), dp(8), dp(14), dp(8));
+        chip.setEnabled(enabled);
+        chip.setAlpha(enabled ? 1f : 0.35f);
+        if (enabled) {
+            chip.setClickable(true);
+            chip.setFocusable(true);
+            chip.setOnClickListener(v -> action.run());
+        }
+        return chip;
+    }
+
+    private View menuEmpty(String message) {
+        return text(message, 12, c(R.color.lofi_text_secondary), null);
+    }
+
+    private void setGridEnabled(boolean enabled) {
+        gridEnabled = enabled;
+        if (gridOverlay != null) {
+            gridOverlay.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Zamanlayıcı
+    // ------------------------------------------------------------------
+
+    private void onShutterPressed() {
+        if (busy || countdownActive) return;
+        if (timerSeconds <= 0) {
+            shoot();
+            return;
+        }
+        if (camera == null || library == null || recipe == null
+                || !hasStoragePermission()) {
+            // shoot() aynı guard'ları kullanıp doğru durum mesajını gösterir.
+            shoot();
+            return;
+        }
+        beginCountdown(timerSeconds);
+    }
+
+    private void beginCountdown(int seconds) {
+        countdownActive = true;
+        countdownRemaining = seconds;
+        setShutterReady(false);
+        showCountdownNumber();
+        setStatus(getString(R.string.camera_status_timer, countdownRemaining));
+        scheduleCountdownTick();
+    }
+
+    private void scheduleCountdownTick() {
+        countdownRunnable = () -> {
+            if (!countdownActive) return;
+            countdownRemaining--;
+            if (countdownRemaining <= 0) {
+                finishCountdown();
+            } else {
+                showCountdownNumber();
+                setStatus(getString(R.string.camera_status_timer, countdownRemaining));
+                countdownHandler.postDelayed(countdownRunnable, 1000);
+            }
+        };
+        countdownHandler.postDelayed(countdownRunnable, 1000);
+    }
+
+    private void finishCountdown() {
+        countdownActive = false;
+        countdownRunnable = null;
+        hideCountdown();
+        setShutterReady(true);
+        shoot();
+    }
+
+    private void cancelCountdown() {
+        if (!countdownActive) {
+            hideCountdown();
+            return;
+        }
+        stopCountdown();
+        setShutterReady(camera != null);
+        setStatus(getString(R.string.status_ready));
+    }
+
+    /** Geri sayımı sessizce durdurur; yaşam döngüsü ve lens değişimi kullanır. */
+    private void stopCountdown() {
+        countdownActive = false;
+        if (countdownRunnable != null) {
+            countdownHandler.removeCallbacks(countdownRunnable);
+            countdownRunnable = null;
+        }
+        hideCountdown();
+    }
+
+    private void showCountdownNumber() {
+        if (countdownOverlay == null || countdownNumber == null) return;
+        countdownNumber.setText(String.valueOf(countdownRemaining));
+        countdownOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void hideCountdown() {
+        if (countdownOverlay != null) countdownOverlay.setVisibility(View.GONE);
+    }
+
     private void releaseCamera() {
+        stopCountdown();
         // Oturum numarasını artır; eski yakalama geri çağrıları yeni oturuma
         // ait görünmesin.
         cameraSession++;
         previewRunning = false;
         Camera cam = camera;
         camera = null;
+        currentPreviewSize = null;
+        currentPictureSize = null;
         if (cam != null) {
             try { cam.stopPreview(); } catch (Exception ignored) { }
             try { cam.setPreviewCallback(null); } catch (Exception ignored) { }
@@ -796,6 +1520,7 @@ public class MainActivity extends Activity {
         // Kamera oturumu bitti; eski bir yakalama geri çağrısı kalan olsa bile
         // yeni oturumun deklanşörünü kilitlemesin.
         busy = false;
+        updateZoomUi();
     }
 
     /**
@@ -994,17 +1719,28 @@ public class MainActivity extends Activity {
         if (library != null && recipe != null && hasCameraPermission() && hasStoragePermission())
             setStatus(getString(R.string.status_ready));
         if (preview != null && preview.getHolder().getSurface() != null) openCamera();
+        updateZoomUi();
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        dismissCameraMenu();
         releaseCamera();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Activity yeniden kurulmaz (manifest configChanges); vizörü yeni
+        // genişliğe göre yeniden ölç.
+        updatePreviewLayout();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        dismissCameraMenu();
         releaseCamera();
     }
 }

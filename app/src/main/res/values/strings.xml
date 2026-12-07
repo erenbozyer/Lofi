@@ -72,9 +72,43 @@
     <string name="gallery_viewer_close">Kapat</string>
     <string name="gallery_viewer_meta">%1$s · %2$s</string>
     <string name="gallery_viewer_counter">%1$d / %2$d</string>
+    <string name="gallery_back">Geri</string>
 
     <!-- Çekim sonucu -->
     <string name="saved_default">Orijinal + efektli kaydedildi</string>
     <string name="save_failed_default">Kayıt başarısız</string>
     <string name="shoot_error">Çekim hatası: %1$s</string>
+
+    <!-- Kamera kontrolleri -->
+    <string name="camera_menu_title">Kamera</string>
+    <string name="camera_more">···</string>
+    <string name="camera_more_description">Kamera menüsü</string>
+    <string name="camera_section_lens">LENS</string>
+    <string name="camera_section_ratio">ORAN</string>
+    <string name="camera_section_timer">ZAMANLAYICI</string>
+    <string name="camera_section_settings">AYARLAR</string>
+    <string name="camera_lens_main">Ana</string>
+    <string name="camera_lens_front">Ön</string>
+    <string name="camera_lens_extra">Yardımcı %1$d</string>
+    <string name="camera_lens_none">Kamera bulunamadı</string>
+    <string name="camera_ratio_4_3">4:3</string>
+    <string name="camera_ratio_16_9">16:9</string>
+    <string name="camera_ratio_1_1">1:1</string>
+    <string name="camera_ratio_3_2">3:2</string>
+    <string name="camera_ratio_unavailable">Bu oran bu kamerada desteklenmiyor</string>
+    <string name="camera_option_off">Kapalı</string>
+    <string name="camera_option_on">Açık</string>
+    <string name="camera_timer_3">3 sn</string>
+    <string name="camera_timer_10">10 sn</string>
+    <string name="camera_timer_cancel">İptal</string>
+    <string name="camera_status_timer">Geri sayım · %1$d sn</string>
+    <string name="camera_setting_jpeg">JPEG kalitesi</string>
+    <string name="camera_setting_grid">Izgara</string>
+    <string name="camera_setting_sound">Deklanşör sesi</string>
+    <string name="camera_jpeg_85">85</string>
+    <string name="camera_jpeg_95">95</string>
+    <string name="camera_grid_3x3">3×3</string>
+    <string name="camera_zoom_out">Uzaklaştır</string>
+    <string name="camera_zoom_in">Yakınlaştır</string>
+    <string name="camera_zoom_value">%1$.1fx</string>
 </resources>
