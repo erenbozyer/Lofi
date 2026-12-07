@@ -11,6 +11,7 @@ import android.util.Log;
 import com.example.lofi.engine.FilmLibrary;
 import com.example.lofi.engine.FilmStock;
 import com.example.lofi.engine.Lut3D;
+import com.example.lofi.engine.OriginalDenoiser;
 
 import java.io.BufferedOutputStream;
 import java.io.File;
@@ -18,8 +19,8 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 
 /**
- * Tek bir deklanşör karesini işler: orijinal JPEG'i ve seçili film/LUT
- * uygulanmış efektli JPEG'i galeriye kaydeder.
+ * Tek bir deklanşör karesini işler: orijinal (hafif temizlenmiş) JPEG'i ve
+ * seçili film/LUT uygulanmış efektli JPEG'i galeriye kaydeder.
  *
  * <p>Rulo / laboratuvar beklemesi yoktur. Her çekim anında iki görüntü üretir.</p>
  */
@@ -29,6 +30,9 @@ public final class ShotProcessor {
 
     /** Efektli JPEG kalitesi: sensör gürültüsünü yeniden sıkıştırmayla artırma. */
     private static final int EFFECT_JPEG_QUALITY = 95;
+
+    /** Orijinal JPEG kalitesi: temizlenmiş bitmap yüksek kaliteyle yazılır. */
+    private static final int ORIGINAL_JPEG_QUALITY = 95;
 
     /**
      * Son çözülen LUT. Aynı film arka arkaya çekildiğinde .cube dosyası
@@ -109,30 +113,48 @@ public final class ShotProcessor {
         final long now = System.currentTimeMillis();
         final String suffix = Long.toHexString(effectiveSeed);
 
-        // 1) ORİJİNAL: baytları uygulama özel dosyasına yaz, galeriye yayınla.
+        // 1) JPEG'i TEK kez çöz. Aynı bitmap hem ORIG hem LOFI için kullanılır.
+        Bitmap decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+        Bitmap bitmap = decoded;
+
         File originals = ensureDir(new File(ctx.getFilesDir(), "originals"));
         File origFile = new File(originals, "orig_" + now + "_" + suffix + ".jpg");
-        writeBytes(origFile, jpeg);
+        Bitmap developed = null;
+        File effectFile = null;
+
         try {
+            // 2) Hafif tek kare denoise: stock kameraya yaklaş, film karakterini koru.
+            //    Başarısız olursa orijinal bitmap ile devam edilir.
+            if (decoded != null) {
+                try {
+                    Bitmap cleaned = OriginalDenoiser.denoise(ctx, decoded);
+                    if (cleaned != null) {
+                        if (cleaned != decoded) decoded.recycle();
+                        bitmap = cleaned;
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "original denoise skipped", t);
+                }
+            }
+
+            // 3) ORİJİNAL: temizlenmiş kareyi yüksek kaliteyle yaz ve galeriye yayınla.
+            //    Bitmap çözülemezse eski davranış korunur: ham baytlar kopyalanır.
+            if (bitmap != null) {
+                writeBitmapJpeg(origFile, bitmap, ORIGINAL_JPEG_QUALITY);
+            } else {
+                writeBytes(origFile, jpeg);
+            }
             Uri origUri = GalleryPublisher.publish(ctx, origFile,
                     "ORIG_" + now + "_" + suffix + ".jpg");
             if (origUri == null) {
                 throw new IllegalStateException("Orijinal görüntü galeriye kaydedilemedi");
             }
-        } finally {
-            deleteQuietly(origFile);
-        }
 
-        // 2) JPEG'i çöz.
-        Bitmap bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
-        if (bitmap == null) {
-            throw new IllegalStateException("JPEG çözülemedi");
-        }
+            if (bitmap == null) {
+                throw new IllegalStateException("JPEG çözülemedi");
+            }
 
-        Bitmap developed = null;
-        File effectFile = null;
-        try {
-            // 3) Efekti çöz: LUT ise Lut3D + NEUTRAL, değilse kaydın stoğu.
+            // 4) Efekti çöz: LUT ise Lut3D + NEUTRAL, değilse kaydın stoğu.
             FilmStock stock;
             Lut3D lut = null;
             if (recipe.isLut()) {
@@ -143,13 +165,13 @@ public final class ShotProcessor {
                 stock = recipe.stock != null ? recipe.stock : FilmStock.NEUTRAL;
             }
 
-            // 4) Efekti uygula (arka plan iş parçacığında senkron).
+            // 5) Efekti aynı (temizlenmiş) bitmap üzerinden uygula.
             developed = Developer.developSync(ctx, bitmap, stock, effectiveSeed, lut);
             if (developed == null) {
                 throw new IllegalStateException("Efekt uygulanamadı");
             }
 
-            // 5) Geçici JPEG'e sıkıştır ve galeriye yayınla.
+            // 6) Geçici JPEG'e sıkıştır ve galeriye yayınla.
             File effects = ensureDir(new File(ctx.getFilesDir(), "effects"));
             effectFile = new File(effects, "lofi_" + now + "_" + suffix + ".jpg");
             try (OutputStream os = new BufferedOutputStream(
@@ -166,7 +188,8 @@ public final class ShotProcessor {
             }
         } finally {
             if (developed != null) developed.recycle();
-            bitmap.recycle();
+            if (bitmap != null) bitmap.recycle();
+            deleteQuietly(origFile);
             if (effectFile != null) deleteQuietly(effectFile);
         }
 
@@ -207,6 +230,15 @@ public final class ShotProcessor {
     private static void writeBytes(File file, byte[] data) throws Exception {
         try (OutputStream os = new FileOutputStream(file)) {
             os.write(data);
+        }
+    }
+
+    private static void writeBitmapJpeg(File file, Bitmap bitmap, int quality) throws Exception {
+        try (OutputStream os = new BufferedOutputStream(
+                new FileOutputStream(file), 64 * 1024)) {
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, os)) {
+                throw new IllegalStateException("JPEG sıkıştırılamadı");
+            }
         }
     }
 

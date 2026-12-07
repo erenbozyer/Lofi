@@ -79,6 +79,9 @@
     <string name="save_failed_default">Kayıt başarısız</string>
     <string name="shoot_error">Çekim hatası: %1$s</string>
 
+    <!-- Canlı film önizlemesi -->
+    <string name="preview_filter_description">Canlı film önizlemesi</string>
+
     <!-- Kamera kontrolleri -->
     <string name="camera_menu_title">Kamera</string>
     <string name="camera_more">···</string>

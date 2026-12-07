@@ -9,8 +9,10 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ImageFormat;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -19,7 +21,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.text.format.DateUtils;
@@ -37,6 +41,7 @@ import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
@@ -64,6 +69,11 @@ public class MainActivity extends Activity {
     private static final String DEFAULT_FILM = "Kodak Portra 400";
     private static final long SEED_FACTOR = 1000003L;
 
+    /** Önizleme karesinin işlenecek en uzun kenarı; CPU'yu sınırlar. */
+    private static final int FILTER_MAX_SIDE = 480;
+    /** Önizleme filtresi için kare aralığı (~20 fps); yavaş cihazda kare atlanır. */
+    private static final long FILTER_FRAME_INTERVAL_MS = 50L;
+
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
 
@@ -81,6 +91,7 @@ public class MainActivity extends Activity {
 
     private FrameLayout previewFrame;
     private FrameLayout previewHolder;
+    private ImageView previewFilterView;
     private View gridOverlay;
     private LinearLayout countdownOverlay;
     private TextView countdownNumber;
@@ -92,9 +103,36 @@ public class MainActivity extends Activity {
     private ScrollView cameraMenuScroll;
 
     private final Handler countdownHandler = new Handler(Looper.getMainLooper());
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private Runnable countdownRunnable;
     private boolean countdownActive;
     private int countdownRemaining;
+
+    // ------------------------------------------------------------------
+    // Canlı film önizlemesi (PreviewFilter + tek iş parçacığı)
+    // ------------------------------------------------------------------
+    private final PreviewFilter previewFilter = new PreviewFilter();
+    private HandlerThread filterThread;
+    private Handler filterHandler;
+    /** Bir kare işlenirken yeni kare alınmaz; gecikmede kare atlanır. */
+    private volatile boolean filterInFlight;
+    /** Film/oran değişiminde artar; eski karelerin ekrana dönmesini engeller. */
+    private volatile int filterGeneration;
+    /** Her film hazırlama isteğinde artar; eski istek sonucu yok sayılır. */
+    private volatile int filterPrepareId;
+    private volatile boolean filterPrepared;
+    /** İşlenecek kare: Y, V, U düzlemleri art arda. */
+    private byte[] filterSamples;
+    private int[] filterPixels;
+    private final Bitmap[] filterBitmaps = new Bitmap[2];
+    private int filterBitmapIndex;
+    private int filterSampleW;
+    private int filterSampleH;
+    private int filterPreviewW;
+    private int filterPreviewH;
+    private int filterStep = 1;
+    private byte[] filterFrameBuffer;
+    private long filterLastFrameAt;
 
     /** 1.0 = dijital zoom yok. */
     private float zoomRatio = 1f;
@@ -124,6 +162,10 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(c(R.color.lofi_bg));
 
+        filterThread = new HandlerThread("preview-filter");
+        filterThread.start();
+        filterHandler = new Handler(filterThread.getLooper());
+
         previewFrame = new FrameLayout(this);
         previewHolder = new FrameLayout(this);
 
@@ -147,6 +189,13 @@ public class MainActivity extends Activity {
             }
         });
         previewHolder.addView(preview, new FrameLayout.LayoutParams(MP, MP));
+
+        // Vizörün üstünde, yalnızca işlenmiş kare hazırken görünen film katmanı.
+        previewFilterView = new ImageView(this);
+        previewFilterView.setScaleType(ImageView.ScaleType.FIT_XY);
+        previewFilterView.setContentDescription(getString(R.string.preview_filter_description));
+        previewFilterView.setVisibility(View.GONE);
+        previewHolder.addView(previewFilterView, new FrameLayout.LayoutParams(MP, MP));
 
         gridOverlay = new GridOverlay();
         gridOverlay.setVisibility(gridEnabled ? View.VISIBLE : View.GONE);
@@ -521,6 +570,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateFilmInfo() {
+        preparePreviewFilter();
         if (recipe == null) {
             filmName.setText(R.string.film_loading);
             sourceChip.setText(R.string.source_unknown);
@@ -842,6 +892,11 @@ public class MainActivity extends Activity {
         // Son çare: kamera varsayılan parametreleriyle devam et.
         try {
             Camera.Parameters fallback = cam.getParameters();
+            try {
+                fallback.setPreviewFormat(ImageFormat.NV21);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Önizleme formatı ayarlanamadı", e);
+            }
             fallback.setJpegQuality(jpegQuality);
             fallback.setRotation(orientation);
             cam.setParameters(fallback);
@@ -859,6 +914,13 @@ public class MainActivity extends Activity {
             }
             if (picture != null) {
                 params.setPictureSize(picture.width, picture.height);
+            }
+            // Canlı film önizlemesi NV21 kareleri okur; desteklenmeyen bir
+            // birleşimde setParameters aşağıdaki catch'e düşer.
+            try {
+                params.setPreviewFormat(ImageFormat.NV21);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Önizleme formatı ayarlanamadı", e);
             }
             params.setJpegQuality(jpegQuality);
             List<String> focusModes = params.getSupportedFocusModes();
@@ -1127,6 +1189,7 @@ public class MainActivity extends Activity {
         if (previewSize == null) previewSize = choosePreviewSize(previewSizes, ratio);
 
         previewRunning = false;
+        detachPreviewFilter();
         try { cam.stopPreview(); } catch (Exception ignored) { }
         try {
             if (previewSize != null) {
@@ -1504,6 +1567,7 @@ public class MainActivity extends Activity {
 
     private void releaseCamera() {
         stopCountdown();
+        detachPreviewFilter();
         // Oturum numarasını artır; eski yakalama geri çağrıları yeni oturuma
         // ait görünmesin.
         cameraSession++;
@@ -1514,6 +1578,7 @@ public class MainActivity extends Activity {
         currentPictureSize = null;
         if (cam != null) {
             try { cam.stopPreview(); } catch (Exception ignored) { }
+            try { cam.setPreviewCallbackWithBuffer(null); } catch (Exception ignored) { }
             try { cam.setPreviewCallback(null); } catch (Exception ignored) { }
             try { cam.release(); } catch (Exception ignored) { }
         }
@@ -1549,12 +1614,13 @@ public class MainActivity extends Activity {
         try {
             cam.startPreview();
             previewRunning = true;
-            return true;
         } catch (Exception e) {
             previewRunning = false;
             Log.w(TAG, "startPreview başarısız", e);
             return false;
         }
+        attachPreviewFilter();
+        return true;
     }
 
     private void restartPreview() {
@@ -1575,6 +1641,251 @@ public class MainActivity extends Activity {
             // Zaten durmuş olabilir.
         }
         return startPreviewSafely();
+    }
+
+    // ------------------------------------------------------------------
+    // Canlı film önizlemesi
+    // ------------------------------------------------------------------
+
+    /**
+     * Seçili film için önizleme görünümünü arka planda hazırlar. LUT kayıtları
+     * burada bir kez ayrıştırılır; hazır olana kadar vizör katmanı gizli kalır.
+     */
+    private void preparePreviewFilter() {
+        final FilmLibrary lib = library;
+        final FilmLibrary.Entry target = recipe;
+        final Handler handler = filterHandler;
+        final int requestId = ++filterPrepareId;
+
+        filterGeneration++;
+        filterPrepared = false;
+        hidePreviewFilter();
+        if (handler == null) return;
+
+        handler.post(() -> {
+            if (requestId != filterPrepareId) return;
+            boolean ok;
+            try {
+                ok = previewFilter.prepare(target, lib);
+            } catch (Throwable t) {
+                Log.w(TAG, "Önizleme filtresi hazırlanamadı", t);
+                ok = false;
+            }
+            if (requestId == filterPrepareId) filterPrepared = ok;
+        });
+    }
+
+    /**
+     * Önizleme başladığında kareleri tamponla ister. Kare boyutu uzun kenarı
+     * {@link #FILTER_MAX_SIDE} ile sınırlayacak adımla örneklenir.
+     */
+    private void attachPreviewFilter() {
+        Camera cam = camera;
+        if (cam == null || previewFilterView == null || currentPreviewSize == null) return;
+
+        final int w = currentPreviewSize.width;
+        final int h = currentPreviewSize.height;
+        if (w <= 0 || h <= 0) return;
+
+        int format;
+        try {
+            format = cam.getParameters().getPreviewFormat();
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (format != ImageFormat.NV21) {
+            Log.w(TAG, "Önizleme formatı NV21 değil, filtre kapalı: " + format);
+            return;
+        }
+
+        int step = (int) Math.ceil(Math.max(w, h) / (double) FILTER_MAX_SIDE);
+        if (step < 1) step = 1;
+        final int ow = (w + step - 1) / step;
+        final int oh = (h + step - 1) / step;
+        if (ow <= 0 || oh <= 0) return;
+
+        if (filterSamples == null || filterSampleW != ow || filterSampleH != oh) {
+            try {
+                filterSamples = new byte[ow * oh * 3];
+                filterPixels = new int[ow * oh];
+                filterBitmaps[0] = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
+                filterBitmaps[1] = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Önizleme karesi için bellek ayrılamadı", e);
+                filterSamples = null;
+                filterPixels = null;
+                return;
+            }
+            filterBitmapIndex = 0;
+            filterSampleW = ow;
+            filterSampleH = oh;
+            // Önceki boyutun karesi görünmesin.
+            hidePreviewFilter();
+        }
+        filterStep = step;
+        filterPreviewW = w;
+        filterPreviewH = h;
+
+        final int needed = w * h * 3 / 2;
+        if (filterFrameBuffer == null || filterFrameBuffer.length != needed) {
+            filterFrameBuffer = new byte[needed];
+        }
+
+        try {
+            cam.setPreviewCallbackWithBuffer(this::onPreviewFrame);
+            cam.addCallbackBuffer(filterFrameBuffer);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Önizleme geri çağrısı kurulamadı", e);
+        }
+    }
+
+    /** Önizleme durunca geri çağrıyı ve katmanı temizler. */
+    private void detachPreviewFilter() {
+        Camera cam = camera;
+        if (cam != null) {
+            try {
+                cam.setPreviewCallbackWithBuffer(null);
+            } catch (RuntimeException ignored) {
+                // Kamera kapanmış olabilir.
+            }
+        }
+        filterGeneration++;
+        filterInFlight = false;
+        filterLastFrameAt = 0L;
+        hidePreviewFilter();
+    }
+
+    /**
+     * Kamera iş parçacığından gelen kare. Burada yalnızca küçük bir örnek
+     * kopyalanır; YUV dönüşümü ve efekt {@code preview-filter} iş
+     * parçacığında yapılır. Tampon her durumda kameraya geri verilir.
+     */
+    private void onPreviewFrame(byte[] data, Camera cam) {
+        try {
+            if (cam == null || data == null) return;
+            if (cam != camera || !previewRunning) return;
+            if (busy) {
+                // Çekim/kayıt sırasında CPU'yu lab hattına bırak; vizör canlı kalsın.
+                if (previewFilterView != null
+                        && previewFilterView.getVisibility() == View.VISIBLE) {
+                    hidePreviewFilter();
+                }
+                return;
+            }
+            if (filterInFlight || !filterPrepared
+                    || filterSamples == null || filterPixels == null) return;
+
+            final int w = filterPreviewW;
+            final int h = filterPreviewH;
+            if (w <= 0 || h <= 0 || data.length < w * h * 3 / 2) return;
+
+            final long now = SystemClock.uptimeMillis();
+            if (now - filterLastFrameAt < FILTER_FRAME_INTERVAL_MS) return;
+            filterLastFrameAt = now;
+
+            final int ow = filterSampleW;
+            final int oh = filterSampleH;
+            final byte[] samples = filterSamples;
+            downsampleNv21(data, w, h, filterStep, samples, ow, oh);
+
+            final int[] pixels = filterPixels;
+            final Bitmap target = filterBitmaps[filterBitmapIndex];
+            if (pixels == null || target == null) return;
+            filterBitmapIndex ^= 1;
+
+            final int generation = filterGeneration;
+            final Handler handler = filterHandler;
+            if (handler == null) return;
+
+            filterInFlight = true;
+            if (!handler.post(() -> renderFilterFrame(samples, ow, oh, pixels, target, generation))) {
+                filterInFlight = false;
+            }
+        } finally {
+            if (data != null && cam != null && cam == camera) {
+                try {
+                    cam.addCallbackBuffer(data);
+                } catch (RuntimeException ignored) {
+                    // Kamera kapanmış olabilir.
+                }
+            }
+        }
+    }
+
+    /** NV21 karesinden her {@code step} pikselde bir Y, V, U örneği alır. */
+    private static void downsampleNv21(byte[] data, int w, int h, int step,
+                                       byte[] out, int ow, int oh) {
+        final int plane = ow * oh;
+        final int vBase = plane;
+        final int uBase = plane * 2;
+        final int chromaBase = w * h;
+        for (int oy = 0; oy < oh; oy++) {
+            final int sy = oy * step;
+            final int srcYRow = sy * w;
+            final int srcCRow = chromaBase + (sy >> 1) * w;
+            final int dstRow = oy * ow;
+            for (int ox = 0; ox < ow; ox++) {
+                final int sx = ox * step;
+                out[dstRow + ox] = data[srcYRow + sx];
+                final int c = srcCRow + (sx & ~1);
+                out[vBase + dstRow + ox] = data[c];
+                out[uBase + dstRow + ox] = data[c + 1];
+            }
+        }
+    }
+
+    /** Filtreyi uygular ve hazır kareyi UI iş parçacığına devreder. */
+    private void renderFilterFrame(byte[] samples, int ow, int oh,
+                                   int[] pixels, Bitmap target, int generation) {
+        boolean ok = false;
+        try {
+            previewFilter.apply(samples, ow, oh, pixels);
+            target.setPixels(pixels, 0, ow, 0, 0, ow, oh);
+            ok = true;
+        } catch (Throwable t) {
+            Log.w(TAG, "Önizleme karesi işlenemedi", t);
+        } finally {
+            filterInFlight = false;
+        }
+        if (!ok) return;
+
+        uiHandler.post(() -> {
+            if (generation != filterGeneration) return;
+            if (camera == null || !previewRunning) return;
+            showPreviewFilter(target);
+        });
+    }
+
+    private void showPreviewFilter(Bitmap bitmap) {
+        if (previewFilterView == null || bitmap == null) return;
+        previewFilterView.setImageBitmap(bitmap);
+        if (previewFilterView.getVisibility() == View.VISIBLE) return;
+        previewFilterView.setAlpha(0f);
+        previewFilterView.setVisibility(View.VISIBLE);
+        previewFilterView.animate().alpha(1f).setDuration(180).start();
+    }
+
+    private void hidePreviewFilter() {
+        if (previewFilterView == null) return;
+        previewFilterView.animate().cancel();
+        previewFilterView.setAlpha(1f);
+        previewFilterView.setImageBitmap(null);
+        previewFilterView.setVisibility(View.GONE);
+    }
+
+    /** Activity kapanırken iş parçacığını ve bekleyen kareleri bırakır. */
+    private void shutdownPreviewFilter() {
+        detachPreviewFilter();
+        Handler handler = filterHandler;
+        filterHandler = null;
+        if (handler != null) handler.removeCallbacksAndMessages(null);
+        if (filterThread != null) {
+            filterThread.quitSafely();
+            filterThread = null;
+        }
+        filterPrepareId++;
+        filterPrepared = false;
+        previewFilter.reset();
     }
 
     // ------------------------------------------------------------------
@@ -1742,5 +2053,6 @@ public class MainActivity extends Activity {
         super.onDestroy();
         dismissCameraMenu();
         releaseCamera();
+        shutdownPreviewFilter();
     }
 }
