@@ -3,7 +3,7 @@
 ## 01 Product Overview
 - **Product Name:** Lofi
 - **Tagline:** Analog film ruhunu, düzenleme yapmadan tek deklanşörle yakalayan Android film kamerası.
-- **Description:** Lofi, telefon kamerasını sade bir analog fotoğraf makinesine dönüştüren native Android (Java) uygulamasıdır. Kullanıcı 515 film tarifinden birini seçer, deklanşöre basar ve aynı kare için iki görsel kaydedilir: dokunulmamış `ORIG_…` ve seçilen filmin efektli `LOFI_…` hâli. Tüm işleme cihazda yapılır; hesap, bulut, yükleme, rulo sayacı veya laboratuvar beklemesi yoktur.
+- **Description:** Lofi, telefon kamerasını sade bir analog fotoğraf makinesine dönüştüren native Android (Java) uygulamasıdır. Kullanıcı 515 film tarifinden birini seçer, deklanşöre basar ve aynı kare için iki görsel kaydedilir: hafif denoise uygulanmış `ORIG_…` ve seçilen filmin efektli `LOFI_…` hâli. Tüm işleme cihazda yapılır; hesap, bulut, yükleme, rulo sayacı veya laboratuvar beklemesi yoktur.
 
 ## 02 Problem
 - Analog film görünümü, preset yönetimi veya çok adımlı düzenleme uygulamalarında uzun renk ayarı gerektirir.
@@ -21,11 +21,12 @@ Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden k�
 - Renk ayarı, preset yönetimi veya düzenleme uygulamalarıyla uğraşmak istemeyen günlük kullanıcılar.
 
 ## 05 Core Features (Version 1)
-- **Anlık çift kayıt:** Deklanşör anında kare işlenir; `ORIG_…` (ham) ve `LOFI_…` (efektli) iki görsel galeriye kaydedilir. Rulo, 12 kare sayacı veya laboratuvar beklemesi yoktur.
+- **Anlık çift kayıt:** Deklanşör anında kare işlenir; `ORIG_…` (hafif denoiseli) ve `LOFI_…` (efektli) iki görsel galeriye kaydedilir. Rulo, 12 kare sayacı veya laboratuvar beklemesi yoktur.
 - **515 film tarifi:** 451 Lightroom XMP preset + 64 adet 3D `.cube` LUT; Kodak/Fuji klasik stokları, siyah-beyaz ve sinematik görünümler.
 - **Film efekt motoru:** 256 kademeli ton eğrisi, otomatik beyaz denge, sıcaklık/tint, doygunluk+vibrance, gölge/vurgu renk tonlaması, keskinleştirme, deterministik film greni, halation, bloom ve vignette.
 - **3D LUT işleme:** `.cube` LUT'lar trilinear örneklemeyle uygulanır; LUT bir kez ayrıştırılıp önbelleğe alınır.
 - **Kamera kontrolleri:** Dijital zoom, mevcut lens seçimi, en-boy oranı, 3/10 sn zamanlayıcı ve küçük çekim ayarları (JPEG kalitesi, ızgara, deklanşör sesi); flaş/EV yok.
+- **Canlı film önizlemesi:** Vizörde seçili film/LUT'un ton ve renk görünümü düşük çözünürlükte gerçek zamanlı gösterilir; çekim sırasında gizlenir.
 - **Temiz görüntü:** Hafif luma/kroma denoise, daha muhafazakâr beyaz denge ve azaltılmış gren/keskinlik/fade ile stock kameraya yaklaşan, film karakterini koruyan çıktı.
 - **Akıcı galeri:** Google Photos tarzı açık tema, kesintisiz kaydırma, animasyonlu gün/ay/yıl kapsamı ve dahili fotoğraf görüntüleyici.
 - **Hızlı çekim:** Önceden hesaplanmış ton/vignette eğrileri, gren tablaları, yerinde bant işleme ve WB kazanç lookup'u ile deklanşörden kayda kadar süre minimize edilir.

@@ -21,7 +21,8 @@ MainActivity (UI thread)
         │  takePicture JPEG
         ▼
 ShotProcessor.process()  [thread: shot-processor]
-├─ GalleryPublisher.publish() → ORIG_…
+├─ OriginalDenoiser.denoise() → ORIG_…
+├─ GalleryPublisher.publish() → ORIG_ / LOFI_…
 ├─ BitmapFactory.decodeByteArray()
 ├─ Lut3D.parse() / FilmStock
 └─ Developer.developSync()
@@ -75,12 +76,14 @@ Lofi/
 │     │  ├─ presets/film_presets.json # 451 XMP türevi tarif
 │     │  └─ luts/luts.json + 64 .cube # 3D LUT kataloğu ve dosyaları
 │     ├─ java/com/example/lofi/
-│     │  ├─ MainActivity.java         # Kamera, zoom/lens/menü, izinler, vizör, deklanşör
+│     │  ├─ MainActivity.java         # Kamera, vizör, canlı filtre, izinler, deklanşör
+│     │  ├─ PreviewFilter.java        # Düşük çözünürlüklü canlı film/LUT önizlemesi         # Kamera, zoom/lens/menü, izinler, vizör, deklanşör
 │     │  ├─ CameraControls.java      # Lens listesi, dijital zoom, oran eşlemesi
 │     │  ├─ GalleryActivity.java      # Özel PhotoGrid, animasyonlar, dahili viewer
 │     │  ├─ FilmPickerActivity.java   # Arama, kategori/efekt filtreleri, sonuç döndürme
 │     │  ├─ ShotProcessor.java        # Tek kare: ORIG + LOFI hattı, LUT önbelleği
 │     │  ├─ GalleryPublisher.java     # MediaStore / MediaScanner yayını
+│     │  ├─ engine/OriginalDenoiser.java # Tek kare hafif luma/kroma denoise     # MediaStore / MediaScanner yayını
 │     │  ├─ Developer.java            # WakeLock, WB lookup, 2-6 parçalı havuz, yerinde bantlar
 │     │  └─ engine/
 │     │     ├─ FilmLibrary.java       # Katalog yükleme, LUT okuma, isimle arama
@@ -111,7 +114,7 @@ Lofi/
 - **`MainActivity`:** Kamera yaşam döngüsü, izin akışı, programatik vizör, deklanşör ve durum satırı. Film ve galeri ekranları ayrı Activity'lere taşındı; `showFilmPicker()` / `showGallery()` yalnızca bunları başlatır.
 - **`FilmPickerActivity`:** Arama + marka/kaynak/ton/efekt filtreleri; aileler arası AND, aile içi OR; kategori sayıları; seçim `selected_film_name` + `selected_film_source` ile döner.
 - **`GalleryActivity`:** MediaStore sorgusu, gün/ay/yıl gruplama, pinch kapsam değişimi, sağ gezinme çubuğu, Orijinal/Hepsi/Film slider'ı ve dahili tam ekran viewer.
-- **`ShotProcessor`:** Tek bir JPEG için sırasıyla `ORIG_…` yayını, decode, efekt ve `LOFI_…` yayını. `shot-processor` thread'inde çalışır; son LUT bir kez parse edilip önbelleğe alınır.
+- **`ShotProcessor`:** JPEG TEK kez çözülür; `OriginalDenoiser` hafif denoise uygular, temiz bitmap'ten `ORIG_…` (JPEG 95), aynı bitmap'ten efekt sonrası `LOFI_…` yayınlanır. `shot-processor` thread'inde çalışır; son LUT önbelleğe alınır.
 - **`GalleryPublisher`:** API 29+ için `MediaStore` + `RELATIVE_PATH` + `IS_PENDING`; API 28 ve altı için `Pictures/Lofi` kopyası + `MediaScannerConnection.scanFile`.
 - **`Developer`:** `PARTIAL_WAKE_LOCK`, 1/4 ölçekli önizlemeden `WhiteBalance.gains` + 768'lik lookup, `2-6` parçalı `ExecutorService`, 64 satırlık bantlar; bantlar `int[]` içinde yerinde işlenir (satır kopyası yok).
 - **`FilmEngine`:** Kurulumda ton LUT'u, 1024 adımlı vignette eğrisi ve gren lattice tablaları üretilir; etkisiz aşamalar atlanır; `processRow` tablo okuma + bilinear + piksel aritmetiği yapar.
@@ -122,16 +125,16 @@ Lofi/
 ## 04 Data Flow
 
 1. **Açılış ve katalog:** `MainActivity.onCreate` arayüzü kurar, `loadCatalog()` ile `catalog` thread'inde `FilmLibrary.load(getApplicationContext())` çağırır. `assets/presets/film_presets.json` içindeki 451 tarif ve `assets/luts/luts.json` içindeki 64 `.cube` kaydı kataloğa alınır; `.cube` içeriği çekim anında `Lut3D.parse` ile okunur. UI thread'inde varsayılan tarif seçilir: `Kodak Portra 400` adlı kayıtlardan LUT olanı; LUT yoksa aynı adlı XMP kaydı; hiçbiri yoksa ilk kayıt. Durum "Hazır · deklanşöre bas" olur ve deklanşör açılır.
-2. **Kamera kurulumu:** `CameraControls` mevcut kamera ID'lerini listeler; seçilen lens, oran (4:3/16:9/1:1/3:2) ve JPEG kalitesi `configureCamera` içinde uygulanır. Dijital zoom `setZoom`/`getZoomRatios` ile, zamanlayıcı `Handler` geri sayımıyla yönetilir; ayarlar oturum içinde tutulur.
+2. **Kamera kurulumu:** `CameraControls` mevcut kamera ID'lerini listeler; seçilen lens, oran (4:3/16:9/1:1/3:2) ve JPEG kalitesi `configureCamera` içinde uygulanır. Dijital zoom `setZoom`/`getZoomRatios` ile, zamanlayıcı `Handler` geri sayımıyla yönetilir; ayarlar oturum içinde tutulur. Vizörde `setPreviewCallbackWithBuffer` ile NV21 kareleri alınır; `PreviewFilter` uzun kenarı ≤480 piksele indirip seçili film/LUT'un ton/renk görünümünü ~20 fps'te overlay olarak çizer (gren/halation/bloom atlanır), çekim sırasında gizlenir.
 3. **Film seçimi ve deklanşör:** **Film** düğmesi `FilmPickerActivity` ekranını açar; seçim `recipe` alanını günceller. Deklanşör (veya zamanlayıcı bitince) `busy`, kamera, katalog ve izin kontrollerinden sonra `seed` üretir; önizleme çalışmıyorsa `startPreviewSafely()` ile başlatılır, `Camera.takePicture` çağrılır; hata durumunda bir kez retry. Eski oturumdan gelen callback yoksayılır.
-4. **Orijinal kaydı:** `Camera.PictureCallback` baytları `ShotProcessor.process(...)` çağrısına verir; işlem yeni `shot-processor` thread'inde sürer. Ham baytlar önce `filesDir/originals/orig_<now>_<seedHex>.jpg` dosyasına yazılır, `GalleryPublisher.publish(...)` ile `ORIG_<now>_<seedHex>.jpg` adıyla `Pictures/Lofi` albümüne gönderilir ve geçici dosya silinir. Yayın `null` dönerse işlem hata verir.
-5. **Efekt üretimi:** Aynı JPEG baytları `BitmapFactory.decodeByteArray` ile çözülür. Kayıt LUT ise `Lut3D.parse(lib.readLut(recipe))` ve `FilmStock.NEUTRAL`; XMP türevi ise `recipe.stock` kullanılır. `Developer.developSync(ctx, bitmap, stock, seed, lut)` çağrılır:
+4. **Orijinal kaydı:** `Camera.PictureCallback` baytları `ShotProcessor.process(...)` çağrısına verilir; `shot-processor` thread'inde JPEG TEK kez çözülür. `OriginalDenoiser` 1/4 luma haritasıyla luma coring (%45) + hafif kroma coring (%30) uygular; temiz bitmap JPEG 95 ile `filesDir/originals/` altına yazılır ve `ORIG_<now>_<seedHex>.jpg` olarak `Pictures/Lofi` albümüne yayınlanır. Geçici dosya silinir; yayın `null` dönerse hata döner. **ORIG artık byte-identical değildir** (EXIF düşer, yön pikseldedir).
+5. **Efekt üretimi:** Aynı temizlenmiş bitmap kullanılır (ikinci decode yok). Kayıt LUT ise `Lut3D.parse(lib.readLut(recipe))` ve `FilmStock.NEUTRAL`; XMP türevi ise `recipe.stock` kullanılır. `Developer.developSync(ctx, bitmap, stock, seed, lut)` çağrılır:
    - 1/4 ölçekli `Bitmap` üzerinden `WhiteBalance.gains` hesaplanır; kazançlar 768'lik lookup ile uygulanır (max 1.15, strength 0.5, koyu sahnede sönümleme).
    - `FilmEngine` ton LUT'u, sıcaklık/tint, doygunluk/vibrance, renk ayrımı ve hue karışımını hazırlar; LUT varsa `setLut3D` ile 3B LUT bağlanır.
    - LUT yolunda 1/4 `midLuma` haritasıyla hafif luma coring + kroma blur (denoise) uygulanır; XMP yolunda gren/sharp/fade şiddeti azaltılmıştır. Görüntü 64 satırlık bantlara ayrılır; her bant `PARTS` (2-6) parçaya bölünüp yerinde işlenir. Son LUT önbelleğe alınır.
    - Satır hattı sırası: ton LUT'u + sıcaklık/tint → doygunluk/vibrance → renk ayrımı/hue → varsa 3B LUT (trilinear) → fade → gölge/vurgu tonu → keskinlik → deterministik gren → halation → bloom → vignette → `strength` ile orijinalle karışım.
    - `PowerManager.PARTIAL_WAKE_LOCK` işlem boyunca tutulur; `ExecutorService` `finally` bloğunda kapatılır.
-6. **Efektli kayıt:** Geliştirilen `Bitmap`, JPEG kalite **95** ile sıkıştırılır; `LOFI_<now>_<seedHex>.jpg` olarak galeriye yayınlanır. `ORIG_` baytları değiştirilmeden kopyalanır. `Listener.onSaved(ok, message)` UI thread'inde durum satırını günceller.
+6. **Efektli kayıt:** Geliştirilen `Bitmap`, JPEG kalite **95** ile sıkıştırılır; `LOFI_<now>_<seedHex>.jpg` olarak galeriye yayınlanır. `ORIG_` temizlenmiş bitmap'den üretilmiştir; `LOFI_` aynı girdiden geliştirilir. `Listener.onSaved(ok, message)` UI thread'inde durum satırını günceller.
 7. **Galeri:** **Galeri** düğmesi `GalleryActivity` ekranını açar. Özel recycling `PhotoGrid`, `Scroller` fling, `LruCache` thumbnail ve fade-in ile akıcı kaydırma; Google Photos açık teması (koyu lofi palet istisnası). Gün/ay/yıl kapsamı animasyonlu pinch ile değişir, sağ dizin çubuğu ve Orijinal/Hepsi/Film slider'ı animasyonludur; dahili viewer harici `ACTION_VIEW` kullanmaz.
 
 ## 05 Scalability
@@ -140,8 +143,9 @@ Lofi/
 - **Hesaplama ölçeği:** CPU yoğun iş, 64 satırlık bantlar ve `Math.max(2, Math.min(6, availableProcessors()))` parçalı havuzla yapılır. Yeni efektler satır başına bağımsız veya kurulumda önceden hesaplanmış tablo olarak eklenmeli; satırlar arasında paylaşılan değiştirilebilir durum yaratılmamalıdır.
 - **Bellek sınırı:** Tam boy `ARGB_8888` giriş ve çıkış bitmap'leri aynı anda tutulur; 12 MP karede her biri yaklaşık 48 MB'dir. Kamera, destekliyorsa 12 MP'yi aşmayan en büyük fotoğraf boyutunu seçer; 12 MP üstü yalnızca daha küçük boyut yoksa kullanılır. Daha büyük hedefler, düşük RAM'li eski cihazlarda OOM riski taşır.
 - **Kamera sınırı:** `android.hardware.Camera` legacy API'dir; üretici HAL farkları, preview/picture boyutu reddi ve odak modu desteği değişkendir. `configureCamera` desteklenen boyutları sırayla dener, ancak Camera2'nin kontrol, oturum ve performans yetenekleri yoktur. Gelecek sürümde `camera2` geçişi ayrı bir mimari iş olarak ele alınmalıdır.
-- **Güvenilirlik:** `ORIG_…` efekten önce yayınlanır; efekt veya `LOFI_…` yayını başarısız olursa galeride yalnızca orijinal kalır. Süreç ölümü, uygulama arka plana atılması veya yayın hatası için kuyruk/retry yoktur. Gelecekte kalıcı iş kuyruğu, yarım kalan geçici dosya temizliği ve idempotent yeniden deneme eklenmelidir.
+- **Güvenilirlik:** Temizlenmiş `ORIG_…` efekten önce yayınlanır; efekt veya `LOFI_…` yayını başarısız olursa galeride yalnızca orijinal kalır. Süreç ölümü, uygulama arka plana atılması veya yayın hatası için kuyruk/retry yoktur. Gelecekte kalıcı iş kuyruğu, yarım kalan geçici dosya temizliği ve idempotent yeniden deneme eklenmelidir.
 - **Test otomasyonu:** Projede `src/test` veya `src/androidTest` yoktur; CI yalnızca `assembleDebug` ve `assembleRelease` çalıştırır. `Lut3D.parse`, `FilmStock.fromJson`, `WhiteBalance.gains`, `Noise` determinizmi ve `FilmEngine` çıktısı için birim testleri; galeri yayını için instrumentation testleri eklenmelidir.
+- **Önizleme maliyeti:** Canlı filtre ≤480 pikselde, arka planda `preview-filter` thread'inde çalışır (~20 fps, gecikmede kare atlanır); kamera HAL tam NV21 kareyi ürettiği için pil/ısı maliyeti artar. LUT filmleri XMP'den daha pahalıdır. ORIG denoise 12 MP'de ~0.4–0.9 sn ekleyebilir; 2 sn hedefi zorlanırsa ORIG kalitesi 92'ye çekilebilir.
 - **Ayar durumu:** lens/oran/zamanlayıcı/JPEG/ızgara/ses ayarları oturum içindedir; kalıcı `SharedPreferences` ileride eklenecek. `camera2` + multi-frame denoise/HDR hâlâ teknik borçtur (stock kamera temizliği için uzun vadeli çözüm).
 - **Kod düzeni:** Sorumluluklar `MainActivity` (kamera), `GalleryActivity`, `FilmPickerActivity`, `ShotProcessor`, `Developer`, `GalleryPublisher` ve `engine/` arasında ayrılmıştır. Yeni özellikler bu sınırları büyütmeden eklenmeli; yeni Activity/sınıf eklenince bu dosya ve `AGENTS.md` orkestratör tarafından güncellenmelidir.
 - **Gereksiz yüzey:** `ZXing` bağımlılığı ile `INTERNET` / `ACCESS_WIFI_STATE` izinleri çalışma zamanında kullanılmıyor; QR/barkod veya ağ özelliği eklenmeyecekse kaldırılmalıdır. Bu, APK boyutunu ve izin yüzeyini azaltır.
