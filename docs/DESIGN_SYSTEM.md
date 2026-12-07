@@ -124,30 +124,29 @@ Durum renkleri:
 - **Liste:** `lofi_surface` zemin, `1dp` `lofi_outline` ayırıcı, basılı satır amber %20; satır `18/12dp` dolgu, `15sp` krem ad + sağda kaynak etiketi.
 - Filtre yok ve arama boşsa 515 filmin tamamı listelenir; seçim sonucu `RESULT_OK` ile döner ve alt bardaki film adını günceller.
 
-**Galeri ekranı (`GalleryActivity`)**
-- Tam ekran, `lofi_background` zemin; üstte `gallery_top_scrim` gradyanlı başlık, altta kayan amber thumb'lu üç seçenekli slider.
-- **Gruplar:** aynı günün fotoğrafları bir başlık altında toplanır ("05 Aralık 2026"), kare başına tarih/saat `12sp` ikincil metin.
-- **Kapsam:** pinch ile gün → ay → yıl ve tersi; başlıklar ve sayaç anında güncellenir.
-- **Sağ gezinme çubuğu:** ince dikey şerit, gün/ay/yıl işaretleri; dokununca ilgili gruba atlanır, aktif işaret amber.
-- **Alt slider:** sırasıyla **Orijinal**, **Hepsi**, **Film**; Orijinal yalnızca `ORIG_`, Film yalnızca `LOFI_`, Hepsi ikisini gösterir. Varsayılan Hepsi.
-- **Dahili görüntüleyici:** aynı Activity içinde tam ekran; `ScaleGestureDetector` pinch + pan, yatay kaydırma ile önceki/sonraki, geri tuşuyla kapanır. Harici galeri uygulamasına çıkılmaz.
-- **Thumbnail'ler:** arka plan havuzunda decode edilir, `LruCache` ile tutulur; ana thread'de decode yapılmaz.
-- Küçük resim köşelerinde `gallery_tile_scrim` gradyanı; filtrelenmiş boş durumda `10sp` amber bilgi metni gösterilir.
+**Galeri ekranı (`GalleryActivity`) — GOOGLE PHOTOS İSTİSNASI**
+- Kullanıcı talebiyle bu ekran **açık/beyaz zemin, koyu metin**, yuvarlatılmış kartlar ve minimal chrome kullanır; koyu lofi paleti kamera ve film seçici ekranlarında geçerlidir. İstisna koddaki yorumlarda da belirtilidir.
+- Özel recycling `PhotoGrid` (androidx bağımlılığı yok): sabit hücre boyutu, child pool, binary-search görünür aralık, `Scroller` ile fling. Kaydırma sırasında decode yapılmaz; durunca `LruCache`'ten thumbnail alınır ve placeholder → görsel **fade-in** ile geçilir.
+- Yapışkan gün/ay/yıl başlıkları; kare başına tarih/saat etiketi korunur.
+- Pinch ile gün↔ay↔yıl kapsamı `ValueAnimator` ile geçiş yapar, amaçlanan grup çapa olarak korunur (zıplama yok).
+- Sağ kenarda ince dizin çubuğu; animasyonlu amber işaretçi, dokununca ilgili gruba kaydırma.
+- Alt-orta **Orijinal / Hepsi / Film** slider'ı: kayan amber thumb + etiket renk geçişi; filtre değişiminde grid crossfade/scale animasyonu.
+- Dahili viewer: pinch zoom, pan, çift dokunma zoom, yatay kaydırmada iki katmanlı geçiş, chrome toggle, geri tuşu. Harici uygulamaya çıkılmaz.
 
-
-**Galeri listesi**
-- Aynı dialog ve liste stili; başlık "Galeri · N".
-- Satır dikey: 15sp krem Medium dosya adı (1 satır, END ellipsize) + `3dp` üst boşlukla 12sp ikincil göreli tarih.
-- Boş galeri: "Henüz Lofi fotoğrafı yok" Toast'u; liste açılmaz. Satıra dokunma sistem görüntüleyicisini açar ve dialogu kapatır.
 
 **Durum mesajı**
 - Yalnızca üst barda; 13sp, ikincil krem, en fazla 2 satır, `+2dp` satır aralığı.
 - Metinler `strings.xml`'den: "Hazır · deklanşöre bas", "Çekiliyor…", "Kare alınamadı", "Kamera izni gerekli" vb.
 - Kayıt sonucu ayrıca platform Toast'u ile tekrarlanır; renkli ikon, banner veya snackbar yok.
 
-**Alt kontroller**
-- Tam genişlik, `24/54/24/26dp` dolgu, üstte saydamdan `lofi_scrim`'e gradyan; çerçevesiz.
-- Sıra: Film pill → deklanşör → Galeri pill; altta `14dp` boşlukla 11sp ortalı ipucu ("Her kare orijinal + efektli olarak galeriye kaydedilir").
+**Kamera kontrolleri (`MainActivity` + `CameraControls`)**
+- Üst barda sağda `···` "Kamera menüsü" düğmesi; açılan kaydırılabilir dialogda lens, oran, zamanlayıcı ve ayarlar çipleri.
+- **Zoom satırı:** deklanşörün üstünde `−`, `1.0x`, `+`; vizörde pinch ile dijital zoom. Desteklenmiyorsa kontroller pasif. Oran `Camera.Parameters.getZoomRatios()` değerinden gösterilir.
+- **Lens çipleri:** mevcut kamera ID'leri dürüst etiketlerle (`Ana`, `Ön`, `Yardımcı 2…`); seçimde preview yeniden kurulur, zoom 1.0'a döner. Optik ultrawide/tele iddiası yok.
+- **Oran çipleri:** 4:3 varsayılan; 16:9, 1:1, 3:2 desteklenen boyuta göre aktif/pasif. Vizör mevcut orana göre letterbox olabilir.
+- **Zamanlayıcı:** Kapalı / 3 sn / 10 sn; geri sayım overlay'i mevcut paletle, iptal edilebilir; süre bitince güvenli `shoot()` yolu kullanılır.
+- **Ayarlar:** JPEG 85/95, ızgara Kapalı/3×3, deklanşör sesi Kapalı/Açık. Oturum içi tutulur; kalıcı ayarlar kapsam dışı. Flaş ve EV eklenmez.
+
 
 **Dialog**
 - Zemin `lofi_surface`, başlık krem, `Kapat` amber (`LofiDialog` stili); özel kart/radius yok.
@@ -163,6 +162,7 @@ Durum renkleri:
   - "…" yükleniyor/çekiliyor metinlerinde.
 - Şekil ikonlar: `6dp` amber durum noktası (`bg_dot`), oval deklanşör (`bg_shutter_ring`, `bg_shutter`), pill yüzeyler (`bg_chip`, `bg_secondary_button*`).
 - Yeni ikon kütüphanesi eklenmeyecek. Zorunlu bir ikon gerekirse tek renkli (krem veya amber) shape drawable olarak çizilir ve bu bölüme işlenir.
+- Galeri ekranı, kullanıcı talebiyle Google Photos açık temasıdır; bu tek ekran koyu palet istisnasıdır.
 
 ## 08 Breakpoints
 

@@ -10,6 +10,7 @@ Yeni bir kayıt: en üste eklenir, commit mesajı `[skip ci]` içeriyorsa dökü
 
 | Tarih | Commit | Değişiklik (kısa) | Döküman |
 |---|---|---|---|
+| 2026-12-07 | `b3df0d7` | Google Photos galeri, kamera zoom/lens/menü, kumlanma azaltma | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-06 | `6153df9` | Dökümanlar yeni Activity/galeri/filtre/performansa göre güncellendi | ✅ `AGENTS.md` + `docs/*` |
 | 2026-12-06 | `6c50db7` | Çekim hızlandı; dahili galeri + aranabilir film seçici | ⚠️ → `6153df9` |
 | 2026-12-05 | `5c156f8` | AI brief altyapısı: PRD, Design System, Architecture, AGENTS | ✅ 4 dosya oluşturuldu |

@@ -25,6 +25,9 @@ Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden k�
 - **515 film tarifi:** 451 Lightroom XMP preset + 64 adet 3D `.cube` LUT; Kodak/Fuji klasik stokları, siyah-beyaz ve sinematik görünümler.
 - **Film efekt motoru:** 256 kademeli ton eğrisi, otomatik beyaz denge, sıcaklık/tint, doygunluk+vibrance, gölge/vurgu renk tonlaması, keskinleştirme, deterministik film greni, halation, bloom ve vignette.
 - **3D LUT işleme:** `.cube` LUT'lar trilinear örneklemeyle uygulanır; LUT bir kez ayrıştırılıp önbelleğe alınır.
+- **Kamera kontrolleri:** Dijital zoom, mevcut lens seçimi, en-boy oranı, 3/10 sn zamanlayıcı ve küçük çekim ayarları (JPEG kalitesi, ızgara, deklanşör sesi); flaş/EV yok.
+- **Temiz görüntü:** Hafif luma/kroma denoise, daha muhafazakâr beyaz denge ve azaltılmış gren/keskinlik/fade ile stock kameraya yaklaşan, film karakterini koruyan çıktı.
+- **Akıcı galeri:** Google Photos tarzı açık tema, kesintisiz kaydırma, animasyonlu gün/ay/yıl kapsamı ve dahili fotoğraf görüntüleyici.
 - **Hızlı çekim:** Önceden hesaplanmış ton/vignette eğrileri, gren tablaları, yerinde bant işleme ve WB kazanç lookup'u ile deklanşörden kayda kadar süre minimize edilir.
 - **Aranabilir film seçici:** 515 tarif tam ekran ekranda aranır; marka, kaynak, ton ve efekt türü filtreleri AND mantığıyla birleşir. Seçilen tarif sonraki kareye uygulanır.
 - **Tam ekran vizör ve sade arayüz:** Yarı saydam yuvarlatılmış üst bilgi çubuğu, büyük dairesel deklanşör, ayrı **Film** ve **Galeri** düğmeleri; koyu kahve, krem ve amber tema.
@@ -33,6 +36,7 @@ Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden k�
 
 ## 06 Out of Scope (for now)
 - Flaş ve EV (pozlama) kontrolü.
+- Kalıcı ayarlar (`SharedPreferences`) ve `camera2` tabanlı çoklu kare denoise/HDR.
 - Kendi `.cube` dosyasını içe aktarma arayüzü.
 - Cihaza göre kamera yönlendirme ince ayarı.
 - Wi-Fi paylaşım sunucusu.
