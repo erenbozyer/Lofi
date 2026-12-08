@@ -146,6 +146,7 @@ Durum renkleri:
 - **Oran çipleri:** 4:3 varsayılan; 16:9, 1:1, 3:2 desteklenen boyuta göre aktif/pasif. Vizör mevcut orana göre letterbox olabilir.
 - **Zamanlayıcı:** Kapalı / 3 sn / 10 sn; geri sayım overlay'i mevcut paletle, iptal edilebilir; süre bitince güvenli `shoot()` yolu kullanılır.
 - **Ayarlar:** JPEG 85/95, ızgara Kapalı/3×3, deklanşör sesi Kapalı/Açık. Oturum içi tutulur; kalıcı ayarlar kapsam dışı. Flaş ve EV eklenmez.
+- **Ayar kalıcılığı:** lens, oran, zamanlayıcı, JPEG kalitesi, ızgara ve deklanşör sesi uygulama açılışlarında korunur.
 - **Canlı film önizlemesi:** Vizör üzerinde ince bir overlay katmanı; seçili film/LUT'un ton/renk görünümü ≤480 pikselde ~20 fps gösterilir. Gren, halation, bloom ve keskinlik önizlemede yoktur (anlık çekimde uygulanır); çekim sırasında overlay gizlenir. LUT okunamadıysa düz vizör kalır.
 
 

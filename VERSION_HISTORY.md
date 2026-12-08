@@ -10,6 +10,7 @@ Yeni bir kayıt: en üste eklenir, commit mesajı `[skip ci]` içeriyorsa dökü
 
 | Tarih | Commit | Değişiklik (kısa) | Döküman |
 |---|---|---|---|
+| 2026-12-08 | `0dcfc39` | Kalıcı ayarlar, testler, önizleme WB ve uyarlanır ORIG kalitesi | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-08 | `12626ea` | ORIG'e hafif denoise; vizörde canlı film/LUT önizlemesi | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-07 | `b3df0d7` | Google Photos galeri, kamera zoom/lens/menü, kumlanma azaltma | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-06 | `6153df9` | Dökümanlar yeni Activity/galeri/filtre/performansa göre güncellendi | ✅ `AGENTS.md` + `docs/*` |

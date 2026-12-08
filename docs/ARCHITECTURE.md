@@ -83,7 +83,9 @@ Lofi/
 │     │  ├─ FilmPickerActivity.java   # Arama, kategori/efekt filtreleri, sonuç döndürme
 │     │  ├─ ShotProcessor.java        # Tek kare: ORIG + LOFI hattı, LUT önbelleği
 │     │  ├─ GalleryPublisher.java     # MediaStore / MediaScanner yayını
-│     │  ├─ engine/OriginalDenoiser.java # Tek kare hafif luma/kroma denoise     # MediaStore / MediaScanner yayını
+│     │  ├─ GalleryPublisher.java     # MediaStore / MediaScanner yayını
+│     │  ├─ SettingsStore.java         # SharedPreferences: kalıcı kamera ayarları
+│     │  └─ engine/OriginalDenoiser.java # Uyarlanır tek kare luma/kroma denoise
 │     │  ├─ Developer.java            # WakeLock, WB lookup, 2-6 parçalı havuz, yerinde bantlar
 │     │  └─ engine/
 │     │     ├─ FilmLibrary.java       # Katalog yükleme, LUT okuma, isimle arama
@@ -114,7 +116,7 @@ Lofi/
 - **`MainActivity`:** Kamera yaşam döngüsü, izin akışı, programatik vizör, deklanşör ve durum satırı. Film ve galeri ekranları ayrı Activity'lere taşındı; `showFilmPicker()` / `showGallery()` yalnızca bunları başlatır.
 - **`FilmPickerActivity`:** Arama + marka/kaynak/ton/efekt filtreleri; aileler arası AND, aile içi OR; kategori sayıları; seçim `selected_film_name` + `selected_film_source` ile döner.
 - **`GalleryActivity`:** MediaStore sorgusu, gün/ay/yıl gruplama, pinch kapsam değişimi, sağ gezinme çubuğu, Orijinal/Hepsi/Film slider'ı ve dahili tam ekran viewer.
-- **`ShotProcessor`:** JPEG TEK kez çözülür; `OriginalDenoiser` hafif denoise uygular, temiz bitmap'ten `ORIG_…` (JPEG 95), aynı bitmap'ten efekt sonrası `LOFI_…` yayınlanır. `shot-processor` thread'inde çalışır; son LUT önbelleğe alınır.
+- **`ShotProcessor`:** JPEG TEK kez çözülür; `OriginalDenoiser` megapiksele göre uyarlanır denoise uygular (≤5 MP tam, 5–8 MP azaltılmış kroma, >8 MP kroma kapalı/luma %35). `ORIG_…` ≤8 MP JPEG 95, >8 MP JPEG 92; `LOFI_…` JPEG 95. Aynı temiz bitmap kullanılır; `shot-processor` thread'inde çalışır, son LUT önbelleğe alınır.
 - **`GalleryPublisher`:** API 29+ için `MediaStore` + `RELATIVE_PATH` + `IS_PENDING`; API 28 ve altı için `Pictures/Lofi` kopyası + `MediaScannerConnection.scanFile`.
 - **`Developer`:** `PARTIAL_WAKE_LOCK`, 1/4 ölçekli önizlemeden `WhiteBalance.gains` + 768'lik lookup, `2-6` parçalı `ExecutorService`, 64 satırlık bantlar; bantlar `int[]` içinde yerinde işlenir (satır kopyası yok).
 - **`FilmEngine`:** Kurulumda ton LUT'u, 1024 adımlı vignette eğrisi ve gren lattice tablaları üretilir; etkisiz aşamalar atlanır; `processRow` tablo okuma + bilinear + piksel aritmetiği yapar.
@@ -144,8 +146,8 @@ Lofi/
 - **Bellek sınırı:** Tam boy `ARGB_8888` giriş ve çıkış bitmap'leri aynı anda tutulur; 12 MP karede her biri yaklaşık 48 MB'dir. Kamera, destekliyorsa 12 MP'yi aşmayan en büyük fotoğraf boyutunu seçer; 12 MP üstü yalnızca daha küçük boyut yoksa kullanılır. Daha büyük hedefler, düşük RAM'li eski cihazlarda OOM riski taşır.
 - **Kamera sınırı:** `android.hardware.Camera` legacy API'dir; üretici HAL farkları, preview/picture boyutu reddi ve odak modu desteği değişkendir. `configureCamera` desteklenen boyutları sırayla dener, ancak Camera2'nin kontrol, oturum ve performans yetenekleri yoktur. Gelecek sürümde `camera2` geçişi ayrı bir mimari iş olarak ele alınmalıdır.
 - **Güvenilirlik:** Temizlenmiş `ORIG_…` efekten önce yayınlanır; efekt veya `LOFI_…` yayını başarısız olursa galeride yalnızca orijinal kalır. Süreç ölümü, uygulama arka plana atılması veya yayın hatası için kuyruk/retry yoktur. Gelecekte kalıcı iş kuyruğu, yarım kalan geçici dosya temizliği ve idempotent yeniden deneme eklenmelidir.
-- **Test otomasyonu:** Projede `src/test` veya `src/androidTest` yoktur; CI yalnızca `assembleDebug` ve `assembleRelease` çalıştırır. `Lut3D.parse`, `FilmStock.fromJson`, `WhiteBalance.gains`, `Noise` determinizmi ve `FilmEngine` çıktısı için birim testleri; galeri yayını için instrumentation testleri eklenmelidir.
-- **Önizleme maliyeti:** Canlı filtre ≤480 pikselde, arka planda `preview-filter` thread'inde çalışır (~20 fps, gecikmede kare atlanır); kamera HAL tam NV21 kareyi ürettiği için pil/ısı maliyeti artar. LUT filmleri XMP'den daha pahalıdır. ORIG denoise 12 MP'de ~0.4–0.9 sn ekleyebilir; 2 sn hedefi zorlanırsa ORIG kalitesi 92'ye çekilebilir.
-- **Ayar durumu:** lens/oran/zamanlayıcı/JPEG/ızgara/ses ayarları oturum içindedir; kalıcı `SharedPreferences` ileride eklenecek. `camera2` + multi-frame denoise/HDR hâlâ teknik borçtur (stock kamera temizliği için uzun vadeli çözüm).
+- **Test otomasyonu:** `src/test` altında `Lut3D`, `WhiteBalance`, `Noise`, `FilmEngine` JVM testleri; `src/androidTest` altında `FilmStock.fromJson` ve paket adı smoke testi var. `testInstrumentationRunner = AndroidJUnitRunner` tanımlı. CI hâlâ yalnızca `assembleDebug`/`assembleRelease` çalıştırır; testler cihazda/JVM'de manuel koşulur.
+- **Önizleme maliyeti:** Canlı filtre ≤480 pikselde, arka planda `preview-filter` thread'inde çalışır (~20 fps, gecikmede kare atlanır). Önizleme artık `WhiteBalance.gains` + WB uygulamasını da yapıyor (kare başına ~1.5–2 ms, %70/30 yumuşatma); sıra çekimle aynıdır: WB → ton → efekt. ORIG denoise uyarlanır hale geldi: 12 MP'de kroma adımı kapalı, ORIG JPEG 92 → süre ~0.30–0.65 sn.
+- **Ayar durumu:** lens/oran/zamanlayıcı/JPEG/ızgara/ses ayarları `SettingsStore` üzerinden `SharedPreferences` içinde kalıcıdır. `camera2` + multi-frame denoise/HDR hâlâ teknik borçtur (stock kamera temizliği için uzun vadeli çözüm).
 - **Kod düzeni:** Sorumluluklar `MainActivity` (kamera), `GalleryActivity`, `FilmPickerActivity`, `ShotProcessor`, `Developer`, `GalleryPublisher` ve `engine/` arasında ayrılmıştır. Yeni özellikler bu sınırları büyütmeden eklenmeli; yeni Activity/sınıf eklenince bu dosya ve `AGENTS.md` orkestratör tarafından güncellenmelidir.
 - **Gereksiz yüzey:** `ZXing` bağımlılığı ile `INTERNET` / `ACCESS_WIFI_STATE` izinleri çalışma zamanında kullanılmıyor; QR/barkod veya ağ özelliği eklenmeyecekse kaldırılmalıdır. Bu, APK boyutunu ve izin yüzeyini azaltır.
