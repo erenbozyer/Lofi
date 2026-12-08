@@ -3,15 +3,17 @@ package com.example.lofi;
 import com.example.lofi.engine.FilmLibrary;
 import com.example.lofi.engine.FilmStock;
 import com.example.lofi.engine.Lut3D;
+import com.example.lofi.engine.WhiteBalance;
 
 /**
  * Vizör önizlemesine seçili filmin görünümünü uygular.
  *
  * <p>Tek sorumluluk: düşük çözünürlüklü, NV21'den indirgenmiş bir kareye
- * ton LUT'u, sıcaklık/tint, doygunluk/vibrance, renk ayrımı, hue, 3B LUT,
- * fade, gölge/vurgu tonu ve vignette aşamalarını uygulamak. Renk formülleri
- * {@link com.example.lofi.engine.FilmEngine} ile aynıdır; gerçek zamanlı
- * kaldığı için gren, halation, bloom, keskinlik ve denoise atlanır.</p>
+ * otomatik beyaz denge, ton LUT'u, sıcaklık/tint, doygunluk/vibrance, renk
+ * ayrımı, hue, 3B LUT, fade, gölge/vurgu tonu ve vignette aşamalarını
+ * uygulamak. Sıra {@link com.example.lofi.engine.FilmEngine} ile aynıdır
+ * (WB → ton → efekt); gerçek zamanlı kaldığı için gren, halation, bloom,
+ * keskinlik ve denoise atlanır.</p>
  *
  * <p>Tüm ağır işler {@link #prepare(FilmLibrary.Entry, FilmLibrary)} ve
  * {@link #apply(byte[], int, int, int[])} içinde yapılır; bu metotlar
@@ -27,6 +29,10 @@ final class PreviewFilter {
     private static final float BLACK_LIFT_SCALE = 0.65f;
     private static final float SHADOW_TONE_SCALE = 0.65f;
 
+    /** Kare kare WB kazanç titremesini önleyen karışım (önceki %70, yeni %30). */
+    private static final float WB_SMOOTH_PREV = 0.7f;
+    private static final float WB_SMOOTH_NEW = 0.3f;
+
     // --- NV21 -> RGB tabloları (sınıf yüklenirken bir kez) ---
     /** Sınırlı aralık luma: (Y-16)/219. */
     private static final float[] Y2F = new float[256];
@@ -35,6 +41,8 @@ final class PreviewFilter {
     /** G kanalı: 0.344*Cb + 0.714*Cr, U ve V ile indekslenir. */
     private static final float[] G_UV = new float[256 * 256];
     private static final float[] SRGB_TO_LIN = new float[257];
+    /** 0..255 kanal değerini 0..1 aralığına taşıyan tablo (WB sonrası okuma). */
+    private static final float[] BYTE2F = new float[256];
 
     static {
         for (int i = 0; i < 256; i++) {
@@ -55,6 +63,9 @@ final class PreviewFilter {
             SRGB_TO_LIN[i] = c <= 0.04045f
                     ? c / 12.92f
                     : (float) Math.pow((c + 0.055) / 1.055, 2.4);
+        }
+        for (int i = 0; i < 256; i++) {
+            BYTE2F[i] = i / 255f;
         }
     }
 
@@ -95,6 +106,10 @@ final class PreviewFilter {
     private float[] vigCurve;
     private int vigW = -1;
     private int vigH = -1;
+
+    /** Yumuşatılmış WB kazançları; ilk karede doğrudan ölçülen değerle tohumlanır. */
+    private final float[] wbGains = new float[]{1f, 1f, 1f};
+    private boolean wbPrimed;
 
     /**
      * Seçili kaydı önizleme için hazırlar. LUT kayıtlarında .cube bir kez
@@ -148,6 +163,15 @@ final class PreviewFilter {
         vigCurve = null;
         vigW = -1;
         vigH = -1;
+        resetWhiteBalance();
+    }
+
+    /** WB yumuşatma geçmişini sıfırlar; yeni film/prepare ilk karede yeniden tohumlanır. */
+    private void resetWhiteBalance() {
+        wbGains[0] = 1f;
+        wbGains[1] = 1f;
+        wbGains[2] = 1f;
+        wbPrimed = false;
     }
 
     private void configure(FilmStock stock, Lut3D parsedLut) {
@@ -232,10 +256,18 @@ final class PreviewFilter {
         vigCurve = null;
         vigW = -1;
         vigH = -1;
+
+        // Film/LUT değişti: WB yumuşatması sıfırdan başlasın.
+        resetWhiteBalance();
     }
 
     /**
      * Bir kareyi işler.
+     *
+     * <p>Aşamalar: NV21 → ARGB → otomatik beyaz denge (yumuşatılmış kazançlar)
+     * → ton/renk zinciri. Sıra {@code Developer}/{@code FilmEngine} ile aynıdır;
+     * WB uygulanmış piksel hem filtre girdisi hem {@code strength} karışımının
+     * referansıdır.</p>
      *
      * @param samples Y, V ve U düzlemleri art arda: uzunluk 3*w*h
      * @param w,h     örnek boyutu
@@ -248,6 +280,59 @@ final class PreviewFilter {
 
         ensureVignette(w, h);
 
+        // 1) NV21 -> ARGB: beyaz denge ve ton zincirinin tabanı.
+        decode(samples, w, h, plane, out);
+
+        // 2) Otomatik beyaz denge: kare kare titremeyi %70/30 karışımla yumuşat.
+        applyWhiteBalance(out, plane);
+
+        // 3) Ton/renk zinciri (FilmEngine sırasıyla).
+        shade(w, h, out);
+    }
+
+    /** NV21 düzlemlerini sınırlı aralık Rec.601 ile ARGB'ye çevirir. */
+    private void decode(byte[] samples, int w, int h, int plane, int[] out) {
+        for (int y = 0; y < h; y++) {
+            final int base = y * w;
+            for (int x = 0; x < w; x++) {
+                final int i = base + x;
+                final int yb = samples[i] & 255;
+                final int vb = samples[plane + i] & 255;
+                final int ub = samples[plane * 2 + i] & 255;
+
+                final float r0 = clamp01(Y2F[yb] + R_V[vb]);
+                final float g0 = clamp01(Y2F[yb] - G_UV[(ub << 8) | vb]);
+                final float b0 = clamp01(Y2F[yb] + B_U[ub]);
+
+                out[i] = 0xFF000000
+                        | (to8(r0) << 16)
+                        | (to8(g0) << 8)
+                        | to8(b0);
+            }
+        }
+    }
+
+    /**
+     * Kareye ait WB kazançlarını hesaplar; ilk karede doğrudan uygular,
+     * sonraki karelerde önceki kazançlarla %70/30 karıştırıp uygular.
+     */
+    private void applyWhiteBalance(int[] px, int plane) {
+        final float[] next = WhiteBalance.gains(px, plane);
+        if (wbPrimed) {
+            for (int c = 0; c < 3; c++) {
+                wbGains[c] = wbGains[c] * WB_SMOOTH_PREV + next[c] * WB_SMOOTH_NEW;
+            }
+        } else {
+            wbGains[0] = next[0];
+            wbGains[1] = next[1];
+            wbGains[2] = next[2];
+            wbPrimed = true;
+        }
+        WhiteBalance.apply(px, 0, plane, wbGains);
+    }
+
+    /** Beyaz dengesi uygulanmış ARGB'ye ton, renk ve vignette zincirini uygular. */
+    private void shade(int w, int h, int[] out) {
         final boolean monoL = mono;
         final boolean doSat = hasSat;
         final boolean doSep = hasSep;
@@ -267,19 +352,17 @@ final class PreviewFilter {
         final float mix = amount;
         final float[] vx = vigX, vyT = vigY, vc = vigCurve;
         final int vSteps = VIG_STEPS;
+        final float[] b2f = BYTE2F;
 
         for (int y = 0; y < h; y++) {
             final int base = y * w;
             final float vigYv = vyT != null ? vyT[y] : 0f;
             for (int x = 0; x < w; x++) {
                 final int i = base + x;
-                final int yb = samples[i] & 255;
-                final int vb = samples[plane + i] & 255;
-                final int ub = samples[plane * 2 + i] & 255;
-
-                final float r0 = clamp01(Y2F[yb] + R_V[vb]);
-                final float g0 = clamp01(Y2F[yb] - G_UV[(ub << 8) | vb]);
-                final float b0 = clamp01(Y2F[yb] + B_U[ub]);
+                final int p = out[i];
+                final float r0 = b2f[(p >> 16) & 255];
+                final float g0 = b2f[(p >> 8) & 255];
+                final float b0 = b2f[p & 255];
 
                 float fr, fg, fb;
                 if (monoL) {

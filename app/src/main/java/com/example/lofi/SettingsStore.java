@@ -1,0 +1,164 @@
+package com.example.lofi;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+/**
+ * Kamera ayarlarının kalıcı deposu.
+ *
+ * <p>Tek sorumluluk: {@code lofi_settings} SharedPreferences dosyası üzerinden
+ * tip güvenli okuma/yazma. Bozuk, eksik veya yanlış tipte kayıtlı değerler
+ * sessizce güvenli varsayılana döner; hiçbir metot istisna fırlatmaz.</p>
+ */
+final class SettingsStore {
+
+    private static final String PREFS_NAME = "lofi_settings";
+
+    /** -1 = arka kamera (açılışta çözülür). */
+    static final int DEFAULT_LENS_ID = -1;
+    static final String DEFAULT_ASPECT_RATIO = "4:3";
+    static final int DEFAULT_TIMER_SECONDS = 0;
+    static final int DEFAULT_JPEG_QUALITY = 95;
+    static final boolean DEFAULT_GRID_ENABLED = false;
+    static final boolean DEFAULT_SHUTTER_SOUND_ENABLED = true;
+
+    private static final String KEY_LENS_ID = "lens_id";
+    private static final String KEY_ASPECT_RATIO = "aspect_ratio";
+    private static final String KEY_TIMER_SECONDS = "timer_seconds";
+    private static final String KEY_JPEG_QUALITY = "jpeg_quality";
+    private static final String KEY_GRID_ENABLED = "grid_enabled";
+    private static final String KEY_SHUTTER_SOUND_ENABLED = "shutter_sound_enabled";
+
+    private static final String[] ASPECT_RATIOS = { "4:3", "16:9", "1:1", "3:2" };
+    private static final int[] TIMERS = { 0, 3, 10 };
+    private static final int[] JPEG_QUALITIES = { 85, 95 };
+
+    private final SharedPreferences prefs;
+
+    SettingsStore(Context context) {
+        prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    // ------------------------------------------------------------------
+    // Lens
+    // ------------------------------------------------------------------
+
+    /** Kalıcı lens kimliği; kayıt yoksa veya geçersizse -1 (arka kamera). */
+    int getLensId() {
+        int value;
+        try {
+            value = prefs.getInt(KEY_LENS_ID, DEFAULT_LENS_ID);
+        } catch (ClassCastException e) {
+            return DEFAULT_LENS_ID;
+        }
+        return value >= DEFAULT_LENS_ID ? value : DEFAULT_LENS_ID;
+    }
+
+    void setLensId(int id) {
+        prefs.edit().putInt(KEY_LENS_ID, Math.max(DEFAULT_LENS_ID, id)).apply();
+    }
+
+    // ------------------------------------------------------------------
+    // En-boy oranı
+    // ------------------------------------------------------------------
+
+    /** {@code "4:3"}, {@code "16:9"}, {@code "1:1"} veya {@code "3:2"}. */
+    String getAspectRatio() {
+        String value;
+        try {
+            value = prefs.getString(KEY_ASPECT_RATIO, DEFAULT_ASPECT_RATIO);
+        } catch (ClassCastException e) {
+            return DEFAULT_ASPECT_RATIO;
+        }
+        return isValidAspectRatio(value) ? value : DEFAULT_ASPECT_RATIO;
+    }
+
+    void setAspectRatio(String ratio) {
+        prefs.edit().putString(KEY_ASPECT_RATIO,
+                isValidAspectRatio(ratio) ? ratio : DEFAULT_ASPECT_RATIO).apply();
+    }
+
+    private static boolean isValidAspectRatio(String ratio) {
+        if (ratio == null) return false;
+        for (String candidate : ASPECT_RATIOS) {
+            if (candidate.equals(ratio)) return true;
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------
+    // Zamanlayıcı
+    // ------------------------------------------------------------------
+
+    /** 0 (kapalı), 3 veya 10 saniye. */
+    int getTimerSeconds() {
+        int value;
+        try {
+            value = prefs.getInt(KEY_TIMER_SECONDS, DEFAULT_TIMER_SECONDS);
+        } catch (ClassCastException e) {
+            return DEFAULT_TIMER_SECONDS;
+        }
+        return contains(TIMERS, value) ? value : DEFAULT_TIMER_SECONDS;
+    }
+
+    void setTimerSeconds(int seconds) {
+        prefs.edit().putInt(KEY_TIMER_SECONDS,
+                contains(TIMERS, seconds) ? seconds : DEFAULT_TIMER_SECONDS).apply();
+    }
+
+    // ------------------------------------------------------------------
+    // JPEG kalitesi
+    // ------------------------------------------------------------------
+
+    /** 85 veya 95. */
+    int getJpegQuality() {
+        int value;
+        try {
+            value = prefs.getInt(KEY_JPEG_QUALITY, DEFAULT_JPEG_QUALITY);
+        } catch (ClassCastException e) {
+            return DEFAULT_JPEG_QUALITY;
+        }
+        return contains(JPEG_QUALITIES, value) ? value : DEFAULT_JPEG_QUALITY;
+    }
+
+    void setJpegQuality(int quality) {
+        prefs.edit().putInt(KEY_JPEG_QUALITY,
+                contains(JPEG_QUALITIES, quality) ? quality : DEFAULT_JPEG_QUALITY).apply();
+    }
+
+    // ------------------------------------------------------------------
+    // Izgara / deklanşör sesi
+    // ------------------------------------------------------------------
+
+    boolean isGridEnabled() {
+        try {
+            return prefs.getBoolean(KEY_GRID_ENABLED, DEFAULT_GRID_ENABLED);
+        } catch (ClassCastException e) {
+            return DEFAULT_GRID_ENABLED;
+        }
+    }
+
+    void setGridEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_GRID_ENABLED, enabled).apply();
+    }
+
+    boolean isShutterSoundEnabled() {
+        try {
+            return prefs.getBoolean(KEY_SHUTTER_SOUND_ENABLED, DEFAULT_SHUTTER_SOUND_ENABLED);
+        } catch (ClassCastException e) {
+            return DEFAULT_SHUTTER_SOUND_ENABLED;
+        }
+    }
+
+    void setShutterSoundEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_SHUTTER_SOUND_ENABLED, enabled).apply();
+    }
+
+    private static boolean contains(int[] values, int target) {
+        for (int value : values) {
+            if (value == target) return true;
+        }
+        return false;
+    }
+}

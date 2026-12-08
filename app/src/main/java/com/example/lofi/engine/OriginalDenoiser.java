@@ -16,17 +16,30 @@ import android.graphics.Bitmap;
  * küçükse bir kısmı geri alınır. Kroma için yatay 3 komşu ortalaması
  * uygulanır; güçlü renk kenarları atlanır. İşlem 64 satırlık bantlarla
  * yapılır; tam çözünürlüklü ek geçiş veya büyük geçici dizi yoktur.</p>
+ *
+ * <p>Güç katsayıları kare boyutuna göre uyarlanır: ≤ 5 MP tam kalite,
+ * 5–8 MP kroma yarıya iner, > 8 MP kroma kapanır ve luma %35'e düşer.
+ * Kenar eşikleri değişmez; büyük detay her kademede korunur.</p>
  */
 public final class OriginalDenoiser {
 
-    /** Bu eşiğin altındaki luma detayı kısılır (0..1). */
+    /** Bu eşiğin altındaki luma detayı kısılır (0..1); her boyutta aynıdır. */
     private static final float LUMA_EDGE_THRESHOLD = 0.045f;
-    /** Küçük luma detayının kısılma oranı (0.45 = %45). */
-    private static final float LUMA_STRENGTH = 0.45f;
-    /** Kroma ortalamasının uygulama oranı (0.30 = %30). */
-    private static final float CHROMA_STRENGTH = 0.30f;
     /** Bu eşiğin üstündeki renk farkları (kenarlar) korunur. */
     private static final float CHROMA_EDGE = 0.08f;
+
+    /** ≤ 5 MP: tam kalite (luma %45, kroma %30). */
+    private static final float LUMA_STRENGTH_FULL = 0.45f;
+    private static final float CHROMA_STRENGTH_FULL = 0.30f;
+    /** 5–8 MP: luma tam, kroma yarıya iner (%15). */
+    private static final float CHROMA_STRENGTH_REDUCED = 0.15f;
+    /** > 8 MP: süre için luma %35'e iner, kroma tamamen kapanır. */
+    private static final float LUMA_STRENGTH_LARGE = 0.35f;
+
+    /** Kalite kademesi sınırları (megapiksel). */
+    private static final float MP_FULL_MAX = 5f;
+    private static final float MP_REDUCED_MAX = 8f;
+
     /** Bellek sınırı için bant yüksekliği. */
     private static final int BAND_ROWS = 64;
 
@@ -104,6 +117,24 @@ public final class OriginalDenoiser {
         final int h = target.getHeight();
         if (w <= 0 || h <= 0) return target;
 
+        // Kalite/süre dengesi kare boyutuna göre seçilir: küçük karelerde tam
+        // kalite, büyük karelerde kroma kapanır ve luma hafif düşer. Kenar
+        // eşiği her kademede aynıdır; güçlü detay yine korunur.
+        final float megapixels = (w * (long) h) / 1_000_000f;
+        final float lumaStrength;
+        final float chromaStrength;
+        if (megapixels <= MP_FULL_MAX) {
+            lumaStrength = LUMA_STRENGTH_FULL;
+            chromaStrength = CHROMA_STRENGTH_FULL;
+        } else if (megapixels <= MP_REDUCED_MAX) {
+            lumaStrength = LUMA_STRENGTH_FULL;
+            chromaStrength = CHROMA_STRENGTH_REDUCED;
+        } else {
+            lumaStrength = LUMA_STRENGTH_LARGE;
+            chromaStrength = 0f;
+        }
+        final boolean useChroma = chromaStrength > 0f;
+
         // 1/4 ölçekli luma haritası + bulanık referans (tek sefer).
         final int tw = Math.max(1, w / 4);
         final int th = Math.max(1, h / 4);
@@ -164,38 +195,41 @@ public final class OriginalDenoiser {
 
                     float nr = r0, ng = g0, nb = b0;
                     if (detail > -LUMA_EDGE_THRESHOLD && detail < LUMA_EDGE_THRESHOLD) {
-                        float sub = detail * LUMA_STRENGTH;
+                        float sub = detail * lumaStrength;
                         nr -= sub;
                         ng -= sub;
                         nb -= sub;
                     }
 
                     // Kroma coring: yatay 3 komşu ortalaması; renk kenarları korunur.
-                    int xr = x < w - 1 ? x + 1 : x;
-                    int pR = band[rowOff + xr];
-                    float yR = luma(BYTE2F[(pR >> 16) & 255],
-                            BYTE2F[(pR >> 8) & 255], BYTE2F[pR & 255]);
-                    float crC = r0 - srcY, cbC = b0 - srcY;
-                    float crR = BYTE2F[(pR >> 16) & 255] - yR;
-                    float cbR = BYTE2F[pR & 255] - yR;
-                    if (x == 0) {
+                    // Büyük karelerde tamamen atlanır (en pahalı adım).
+                    if (useChroma) {
+                        int xr = x < w - 1 ? x + 1 : x;
+                        int pR = band[rowOff + xr];
+                        float yR = luma(BYTE2F[(pR >> 16) & 255],
+                                BYTE2F[(pR >> 8) & 255], BYTE2F[pR & 255]);
+                        float crC = r0 - srcY, cbC = b0 - srcY;
+                        float crR = BYTE2F[(pR >> 16) & 255] - yR;
+                        float cbR = BYTE2F[pR & 255] - yR;
+                        if (x == 0) {
+                            prevCr = crC;
+                            prevCb = cbC;
+                        }
+                        float crSm = 0.25f * prevCr + 0.5f * crC + 0.25f * crR;
+                        float cbSm = 0.25f * prevCb + 0.5f * cbC + 0.25f * cbR;
+                        float crDelta = crSm - crC;
+                        float cbDelta = cbSm - cbC;
+                        if (crDelta > -CHROMA_EDGE && crDelta < CHROMA_EDGE
+                                && cbDelta > -CHROMA_EDGE && cbDelta < CHROMA_EDGE) {
+                            float dCr = crDelta * chromaStrength;
+                            float dCb = cbDelta * chromaStrength;
+                            nr += 1.5748f * dCr;
+                            nb += 1.8556f * dCb;
+                            ng -= 0.4681f * dCr + 0.1873f * dCb;
+                        }
                         prevCr = crC;
                         prevCb = cbC;
                     }
-                    float crSm = 0.25f * prevCr + 0.5f * crC + 0.25f * crR;
-                    float cbSm = 0.25f * prevCb + 0.5f * cbC + 0.25f * cbR;
-                    float crDelta = crSm - crC;
-                    float cbDelta = cbSm - cbC;
-                    if (crDelta > -CHROMA_EDGE && crDelta < CHROMA_EDGE
-                            && cbDelta > -CHROMA_EDGE && cbDelta < CHROMA_EDGE) {
-                        float dCr = crDelta * CHROMA_STRENGTH;
-                        float dCb = cbDelta * CHROMA_STRENGTH;
-                        nr += 1.5748f * dCr;
-                        nb += 1.8556f * dCb;
-                        ng -= 0.4681f * dCr + 0.1873f * dCb;
-                    }
-                    prevCr = crC;
-                    prevCb = cbC;
 
                     band[rowOff + x] = 0xFF000000
                             | (to8(nr) << 16)

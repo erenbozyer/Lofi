@@ -144,6 +144,9 @@ public class MainActivity extends Activity {
     private boolean gridEnabled;
     private boolean shutterSoundEnabled = true;
 
+    /** Kamera ayarlarının kalıcı deposu; menü seçimleri buraya yazılır. */
+    private SettingsStore settings;
+
     private FilmLibrary library;
     private FilmLibrary.Entry recipe;
     private boolean busy;
@@ -151,6 +154,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        settings = new SettingsStore(this);
+        loadStoredSettings();
 
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -220,6 +226,40 @@ public class MainActivity extends Activity {
 
         loadCatalog();
         requestMissingPermissions();
+    }
+
+    /**
+     * Kalıcı kamera ayarlarını okur. Kamera henüz açılmadıysa değerler alanlarda
+     * bekler; {@code openCamera} → {@code configureCamera} bunları uygular.
+     */
+    private void loadStoredSettings() {
+        cameraId = settings.getLensId();
+        int cameraCount = 0;
+        try {
+            cameraCount = Camera.getNumberOfCameras();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Kamera sayısı okunamadı", e);
+        }
+        if (cameraCount <= 0 || cameraId >= cameraCount) {
+            cameraId = SettingsStore.DEFAULT_LENS_ID;
+        }
+        aspectRatio = aspectRatioFromKey(settings.getAspectRatio());
+        timerSeconds = settings.getTimerSeconds();
+        jpegQuality = settings.getJpegQuality();
+        gridEnabled = settings.isGridEnabled();
+        shutterSoundEnabled = settings.isShutterSoundEnabled();
+    }
+
+    private static String aspectRatioKey(CameraControls.Ratio ratio) {
+        if (ratio == null) return SettingsStore.DEFAULT_ASPECT_RATIO;
+        return ratio.width + ":" + ratio.height;
+    }
+
+    private static CameraControls.Ratio aspectRatioFromKey(String key) {
+        for (CameraControls.Ratio ratio : CameraControls.RATIOS) {
+            if (aspectRatioKey(ratio).equals(key)) return ratio;
+        }
+        return CameraControls.RATIO_4_3;
     }
 
     // ------------------------------------------------------------------
@@ -1293,6 +1333,7 @@ public class MainActivity extends Activity {
             }
             chips.add(menuChip(label, id == cameraId, !busy, () -> {
                 switchCamera(id);
+                if (camera != null && cameraId == id) settings.setLensId(id);
                 fillCameraMenu();
             }));
         }
@@ -1322,7 +1363,10 @@ public class MainActivity extends Activity {
                     && Math.abs(ratio.value - aspectRatio.value) < 0.001;
             chips.add(menuChip(getString(ratio.labelRes), selected,
                     available && !busy, () -> {
-                        if (applyAspectRatio(ratio)) fillCameraMenu();
+                        if (applyAspectRatio(ratio)) {
+                            settings.setAspectRatio(aspectRatioKey(ratio));
+                            fillCameraMenu();
+                        }
                     }));
         }
         return chipRow(chips);
@@ -1338,6 +1382,7 @@ public class MainActivity extends Activity {
             chips.add(menuChip(getString(labels[i]), timerSeconds == seconds, true,
                     () -> {
                         timerSeconds = seconds;
+                        settings.setTimerSeconds(seconds);
                         fillCameraMenu();
                     }));
         }
@@ -1352,12 +1397,14 @@ public class MainActivity extends Activity {
         jpegChips.add(menuChip(getString(R.string.camera_jpeg_85), jpegQuality == 85,
                 !busy, () -> {
                     jpegQuality = 85;
+                    settings.setJpegQuality(85);
                     applyJpegQuality();
                     fillCameraMenu();
                 }));
         jpegChips.add(menuChip(getString(R.string.camera_jpeg_95), jpegQuality == 95,
                 !busy, () -> {
                     jpegQuality = 95;
+                    settings.setJpegQuality(95);
                     applyJpegQuality();
                     fillCameraMenu();
                 }));
@@ -1367,14 +1414,14 @@ public class MainActivity extends Activity {
         List<TextView> gridChips = new ArrayList<>();
         gridChips.add(menuChip(getString(R.string.camera_option_off), !gridEnabled,
                 true, () -> {
-                    gridEnabled = false;
                     setGridEnabled(false);
+                    settings.setGridEnabled(false);
                     fillCameraMenu();
                 }));
         gridChips.add(menuChip(getString(R.string.camera_grid_3x3), gridEnabled,
                 true, () -> {
-                    gridEnabled = true;
                     setGridEnabled(true);
+                    settings.setGridEnabled(true);
                     fillCameraMenu();
                 }));
         box.addView(settingsRow(R.string.camera_setting_grid,
@@ -1384,12 +1431,14 @@ public class MainActivity extends Activity {
         soundChips.add(menuChip(getString(R.string.camera_option_off),
                 !shutterSoundEnabled, !busy, () -> {
                     shutterSoundEnabled = false;
+                    settings.setShutterSoundEnabled(false);
                     applyShutterSound(camera);
                     fillCameraMenu();
                 }));
         soundChips.add(menuChip(getString(R.string.camera_option_on),
                 shutterSoundEnabled, !busy, () -> {
                     shutterSoundEnabled = true;
+                    settings.setShutterSoundEnabled(true);
                     applyShutterSound(camera);
                     fillCameraMenu();
                 }));

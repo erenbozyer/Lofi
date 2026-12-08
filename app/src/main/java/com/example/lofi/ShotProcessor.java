@@ -31,8 +31,14 @@ public final class ShotProcessor {
     /** Efektli JPEG kalitesi: sensör gürültüsünü yeniden sıkıştırmayla artırma. */
     private static final int EFFECT_JPEG_QUALITY = 95;
 
-    /** Orijinal JPEG kalitesi: temizlenmiş bitmap yüksek kaliteyle yazılır. */
-    private static final int ORIGINAL_JPEG_QUALITY = 95;
+    /** ≤ 8 MP ORIG kalitesi: küçük karelerde tam temiz görüntü. */
+    private static final int ORIG_QUALITY_SMALL = 95;
+
+    /** > 8 MP ORIG kalitesi: büyük karelerde kayıt süresini kısaltır. */
+    private static final int ORIG_QUALITY_LARGE = 92;
+
+    /** ORIG kalite kademesi için piksel sınırı (8 MP). */
+    private static final long MP_THRESHOLD = 8L * 1000000L;
 
     /**
      * Son çözülen LUT. Aynı film arka arkaya çekildiğinde .cube dosyası
@@ -140,7 +146,7 @@ public final class ShotProcessor {
             // 3) ORİJİNAL: temizlenmiş kareyi yüksek kaliteyle yaz ve galeriye yayınla.
             //    Bitmap çözülemezse eski davranış korunur: ham baytlar kopyalanır.
             if (bitmap != null) {
-                writeBitmapJpeg(origFile, bitmap, ORIGINAL_JPEG_QUALITY);
+                writeBitmapJpeg(origFile, bitmap, origJpegQuality(bitmap));
             } else {
                 writeBytes(origFile, jpeg);
             }
@@ -231,6 +237,15 @@ public final class ShotProcessor {
         try (OutputStream os = new FileOutputStream(file)) {
             os.write(data);
         }
+    }
+
+    /**
+     * ORIG JPEG kalitesini kare boyutuna göre seçer: ≤ 8 MP → 95,
+     * daha büyük karelerde → 92. LOFI kalitesi sabit 95 kalır.
+     */
+    private static int origJpegQuality(Bitmap bitmap) {
+        long pixels = (long) bitmap.getWidth() * bitmap.getHeight();
+        return pixels <= MP_THRESHOLD ? ORIG_QUALITY_SMALL : ORIG_QUALITY_LARGE;
     }
 
     private static void writeBitmapJpeg(File file, Bitmap bitmap, int quality) throws Exception {
