@@ -143,6 +143,8 @@ public class MainActivity extends Activity {
     private int jpegQuality = 95;
     private boolean gridEnabled;
     private boolean shutterSoundEnabled = true;
+    /** {@link SettingsStore} flaş anahtarı: auto / on / off / torch. */
+    private String flashMode = SettingsStore.DEFAULT_FLASH_MODE;
 
     /** Kamera ayarlarının kalıcı deposu; menü seçimleri buraya yazılır. */
     private SettingsStore settings;
@@ -248,6 +250,7 @@ public class MainActivity extends Activity {
         jpegQuality = settings.getJpegQuality();
         gridEnabled = settings.isGridEnabled();
         shutterSoundEnabled = settings.isShutterSoundEnabled();
+        flashMode = settings.getFlashMode();
     }
 
     private static String aspectRatioKey(CameraControls.Ratio ratio) {
@@ -871,6 +874,7 @@ public class MainActivity extends Activity {
         Camera broken = camera;
         camera = null;
         if (broken != null) {
+            turnOffTorch(broken);
             try { broken.release(); } catch (Exception ignored) { }
         }
     }
@@ -937,6 +941,7 @@ public class MainActivity extends Activity {
             } catch (RuntimeException e) {
                 Log.w(TAG, "Önizleme formatı ayarlanamadı", e);
             }
+            applyFlashModeToParams(fallback);
             fallback.setJpegQuality(jpegQuality);
             fallback.setRotation(orientation);
             cam.setParameters(fallback);
@@ -962,6 +967,7 @@ public class MainActivity extends Activity {
             } catch (RuntimeException e) {
                 Log.w(TAG, "Önizleme formatı ayarlanamadı", e);
             }
+            applyFlashModeToParams(params);
             params.setJpegQuality(jpegQuality);
             List<String> focusModes = params.getSupportedFocusModes();
             if (focusModes != null
@@ -1073,6 +1079,78 @@ public class MainActivity extends Activity {
         } catch (RuntimeException e) {
             Log.w(TAG, "JPEG kalitesi uygulanamadı", e);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Flaş
+    // ------------------------------------------------------------------
+
+    /**
+     * Seçili flaş modunu kamera parametrelerine iliştirir. El feneri burada
+     * uygulanmaz; vizör başladıktan sonra {@link #restoreTorchIfSelected}
+     * açar. Mod desteklenmiyorsa güvenli biçimde kapalıya düşer.
+     *
+     * @return seçili mod parametrelere yazıldıysa true
+     */
+    private boolean applyFlashModeToParams(Camera.Parameters params) {
+        if (params == null || SettingsStore.FLASH_TORCH.equals(flashMode)) return false;
+        String desired = CameraControls.flashParameterFor(flashMode);
+        try {
+            List<String> supported = params.getSupportedFlashModes();
+            if (supported == null) return false;
+            if (supported.contains(desired)) {
+                params.setFlashMode(desired);
+                return true;
+            }
+            if (!SettingsStore.FLASH_OFF.equals(flashMode)
+                    && supported.contains(Camera.Parameters.FLASH_MODE_OFF)) {
+                params.setFlashMode(Camera.Parameters.FLASH_MODE_OFF);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Flaş modu parametrelere uygulanamadı", e);
+        }
+        return false;
+    }
+
+    /** El feneri seçiliyse ve kamera henüz fenerde değilse torcu yeniden açar. */
+    private void restoreTorchIfSelected(Camera cam) {
+        if (cam == null || cam != camera) return;
+        if (!SettingsStore.FLASH_TORCH.equals(flashMode)) return;
+        try {
+            if (Camera.Parameters.FLASH_MODE_TORCH.equals(
+                    cam.getParameters().getFlashMode())) {
+                return;
+            }
+        } catch (RuntimeException e) {
+            return;
+        }
+        CameraControls.setFlashMode(cam, Camera.Parameters.FLASH_MODE_TORCH);
+    }
+
+    /** El fenerini söndürür; HAL reddederse sessizce loglar. */
+    private void turnOffTorch(Camera cam) {
+        if (cam == null) return;
+        try {
+            Camera.Parameters params = cam.getParameters();
+            if (!Camera.Parameters.FLASH_MODE_TORCH.equals(params.getFlashMode())) return;
+            params.setFlashMode(Camera.Parameters.FLASH_MODE_OFF);
+            cam.setParameters(params);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "El feneri kapatılamadı", e);
+        }
+    }
+
+    /** Seçimi kaydeder ve açık kameraya uygular; HAL reddederse durum satırı bilgilendirir. */
+    private void selectFlashMode(String mode) {
+        if (busy || countdownActive) return;
+        flashMode = mode;
+        settings.setFlashMode(mode);
+        boolean applied = CameraControls.setFlashMode(camera,
+                CameraControls.flashParameterFor(mode));
+        if (camera != null && !applied) {
+            setStatus(getString(R.string.camera_flash_failed));
+        }
+        fillCameraMenu();
     }
 
     /** Seçilen lensi açar; eski kamera güvenli biçimde bırakılır. */
@@ -1304,6 +1382,8 @@ public class MainActivity extends Activity {
                 buildLensChips(), true);
         addMenuSection(cameraMenuContent, R.string.camera_section_ratio,
                 buildRatioChips(), false);
+        addMenuSection(cameraMenuContent, R.string.camera_section_flash,
+                buildFlashChips(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_timer,
                 buildTimerChips(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_settings,
@@ -1368,6 +1448,22 @@ public class MainActivity extends Activity {
                             fillCameraMenu();
                         }
                     }));
+        }
+        return chipRow(chips);
+    }
+
+    private View buildFlashChips() {
+        List<String> supported = CameraControls.supportedFlashModes(camera);
+        String[] modes = { SettingsStore.FLASH_AUTO, SettingsStore.FLASH_ON,
+                SettingsStore.FLASH_OFF, SettingsStore.FLASH_TORCH };
+        int[] labels = { R.string.camera_flash_auto, R.string.camera_option_on,
+                R.string.camera_option_off, R.string.camera_flash_torch };
+        List<TextView> chips = new ArrayList<>();
+        for (int i = 0; i < modes.length; i++) {
+            final String mode = modes[i];
+            boolean available = CameraControls.isFlashSettingAvailable(supported, mode);
+            chips.add(menuChip(getString(labels[i]), mode.equals(flashMode),
+                    available && !busy && !countdownActive, () -> selectFlashMode(mode)));
         }
         return chipRow(chips);
     }
@@ -1626,6 +1722,8 @@ public class MainActivity extends Activity {
         currentPreviewSize = null;
         currentPictureSize = null;
         if (cam != null) {
+            // El feneri açık kaldıysa serbest bırakmadan önce söndür.
+            turnOffTorch(cam);
             try { cam.stopPreview(); } catch (Exception ignored) { }
             try { cam.setPreviewCallbackWithBuffer(null); } catch (Exception ignored) { }
             try { cam.setPreviewCallback(null); } catch (Exception ignored) { }
@@ -1669,6 +1767,7 @@ public class MainActivity extends Activity {
             return false;
         }
         attachPreviewFilter();
+        restoreTorchIfSelected(cam);
         return true;
     }
 
@@ -1962,13 +2061,18 @@ public class MainActivity extends Activity {
         final FilmLibrary.Entry shotRecipe = recipe;
         final FilmLibrary lib = library;
         final long seed = System.currentTimeMillis() * SEED_FACTOR;
+        final boolean torchShot = SettingsStore.FLASH_TORCH.equals(flashMode);
 
         busy = true;
         setStatus(getString(R.string.status_shooting));
 
         boolean started;
         try {
-            started = beginCapture(shotCamera, shotSession, shotRecipe, lib, seed);
+            // Flaş modu çekim anında tazelenir; el feneri burada açılır ve
+            // JPEG geri çağrısında kapatılır.
+            CameraControls.setFlashMode(shotCamera,
+                    CameraControls.flashParameterFor(flashMode));
+            started = beginCapture(shotCamera, shotSession, shotRecipe, lib, seed, torchShot);
         } catch (Exception e) {
             Log.e(TAG, "Çekim başlatılamadı", e);
             started = false;
@@ -1990,7 +2094,8 @@ public class MainActivity extends Activity {
      * @return takePicture çağrısı başarıyla yapıldıysa true
      */
     private boolean beginCapture(Camera shotCamera, int shotSession,
-                                 FilmLibrary.Entry shotRecipe, FilmLibrary lib, long seed) {
+                                 FilmLibrary.Entry shotRecipe, FilmLibrary lib, long seed,
+                                 boolean torchShot) {
         for (int attempt = 0; attempt < 2; attempt++) {
             if (camera != shotCamera || cameraSession != shotSession) return false;
 
@@ -2004,7 +2109,8 @@ public class MainActivity extends Activity {
 
             try {
                 shotCamera.takePicture(null, null,
-                        createPictureCallback(shotCamera, shotSession, shotRecipe, lib, seed));
+                        createPictureCallback(shotCamera, shotSession, shotRecipe, lib, seed,
+                                torchShot));
                 // takePicture önizlemeyi durdurur; geri çağrı yeniden başlatacak.
                 previewRunning = false;
                 return true;
@@ -2021,50 +2127,58 @@ public class MainActivity extends Activity {
 
     private Camera.PictureCallback createPictureCallback(final Camera shotCamera,
             final int shotSession, final FilmLibrary.Entry shotRecipe,
-            final FilmLibrary lib, final long seed) {
+            final FilmLibrary lib, final long seed, final boolean torchShot) {
         return (data, cam) -> {
-            if (data == null) {
-                runOnUiThread(() -> {
-                    if (camera != shotCamera || cameraSession != shotSession) return;
-                    busy = false;
-                    setStatus(getString(R.string.status_no_frame));
-                    restartPreview();
-                });
-                return;
-            }
-
-            // Vizörü hemen geri getir; kayıt arka planda sürsün.
-            runOnUiThread(() -> {
-                if (camera == shotCamera && cameraSession == shotSession) restartPreview();
-            });
-
             try {
-                ShotProcessor.process(getApplicationContext(), data, shotRecipe, lib, seed,
-                        (ok, message) -> runOnUiThread(() -> {
-                            // Kamera oturumu değiştiyse eski kaydın sonucu
-                            // yeni çekimin durumunu ezmesin.
-                            if (camera != shotCamera || cameraSession != shotSession) return;
-                            busy = false;
-                            String text = message;
-                            if (text == null || text.trim().isEmpty()) {
-                                text = getString(ok
-                                        ? R.string.saved_default
-                                        : R.string.save_failed_default);
-                            }
-                            setStatus(text);
-                            Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show();
-                            restartPreview();
-                        }));
-            } catch (Exception e) {
-                Log.e(TAG, "Fotoğraf işlenemedi", e);
+                if (data == null) {
+                    runOnUiThread(() -> {
+                        if (camera != shotCamera || cameraSession != shotSession) return;
+                        busy = false;
+                        setStatus(getString(R.string.status_no_frame));
+                        restartPreview();
+                    });
+                    return;
+                }
+
+                // Vizörü hemen geri getir; kayıt arka planda sürsün.
                 runOnUiThread(() -> {
-                    // Oturum değiştiyse releaseCamera zaten busy=false yaptı;
-                    // yeni oturumun bayrağını ezme.
-                    if (camera != shotCamera || cameraSession != shotSession) return;
-                    busy = false;
-                    setStatus(getString(R.string.save_failed_default));
-                    restartPreview();
+                    if (camera == shotCamera && cameraSession == shotSession) restartPreview();
                 });
+
+                try {
+                    ShotProcessor.process(getApplicationContext(), data, shotRecipe, lib, seed,
+                            (ok, message) -> runOnUiThread(() -> {
+                                // Kamera oturumu değiştiyse eski kaydın sonucu
+                                // yeni çekimin durumunu ezmesin.
+                                if (camera != shotCamera || cameraSession != shotSession) return;
+                                busy = false;
+                                String text = message;
+                                if (text == null || text.trim().isEmpty()) {
+                                    text = getString(ok
+                                            ? R.string.saved_default
+                                            : R.string.save_failed_default);
+                                }
+                                setStatus(text);
+                                Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show();
+                                restartPreview();
+                            }));
+                } catch (Exception e) {
+                    Log.e(TAG, "Fotoğraf işlenemedi", e);
+                    runOnUiThread(() -> {
+                        // Oturum değiştiyse releaseCamera zaten busy=false yaptı;
+                        // yeni oturumun bayrağını ezme.
+                        if (camera != shotCamera || cameraSession != shotSession) return;
+                        busy = false;
+                        setStatus(getString(R.string.save_failed_default));
+                        restartPreview();
+                    });
+                }
+            } finally {
+                // El feneri çekimden sonra her koşulda söndürülür; vizör
+                // yeniden başlarken restoreTorchIfSelected tekrar açar.
+                if (torchShot && camera == shotCamera && cameraSession == shotSession) {
+                    turnOffTorch(shotCamera);
+                }
             }
         };
     }

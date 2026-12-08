@@ -3,11 +3,12 @@ package com.example.lofi;
 import android.hardware.Camera;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
  * Legacy {@link Camera} yeteneklerini tek yerde toplar: lens listesi, dijital
- * zoom ve fotoğraf/vizör oranı eşlemesi.
+ * zoom, fotoğraf/vizör oranı eşlemesi ve flaş modu yardımcıları.
  *
  * <p>UI'dan bağımsızdır ve hiçbir metot kamera yokken istisna fırlatmaz;
  * desteklenmeyen bir yetenek güvenli bir varsayılana düşer.</p>
@@ -222,6 +223,67 @@ final class CameraControls {
             if (pictureSizeFor(sizes, ratio) != null) out.add(ratio);
         }
         return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Flaş
+    // ------------------------------------------------------------------
+
+    /**
+     * {@link SettingsStore} flaş ayarının {@link Camera.Parameters} sabiti
+     * karşılığı. Tanınmayan değer otomatiğe düşer.
+     */
+    static String flashParameterFor(String setting) {
+        if (SettingsStore.FLASH_ON.equals(setting)) return Camera.Parameters.FLASH_MODE_ON;
+        if (SettingsStore.FLASH_OFF.equals(setting)) return Camera.Parameters.FLASH_MODE_OFF;
+        if (SettingsStore.FLASH_TORCH.equals(setting)) return Camera.Parameters.FLASH_MODE_TORCH;
+        return Camera.Parameters.FLASH_MODE_AUTO;
+    }
+
+    /**
+     * Kameranın bildirdiği flaş modları. Kamera açık değilse {@code null}
+     * (bilinmiyor, seçenekler açık kalır); flaş donanımı yoksa boş liste döner.
+     */
+    static List<String> supportedFlashModes(Camera camera) {
+        if (camera == null) return null;
+        try {
+            List<String> modes = camera.getParameters().getSupportedFlashModes();
+            return modes != null ? modes : Collections.emptyList();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Saklanan flaş ayarının destek listesinde kullanılabilir olup olmadığı.
+     * Kapalı her zaman seçilebilir; liste {@code null} ise kamera kapalıdır ve
+     * seçenekler devre dışı bırakılmaz.
+     */
+    static boolean isFlashSettingAvailable(List<String> supported, String setting) {
+        if (SettingsStore.FLASH_OFF.equals(setting)) return true;
+        if (supported == null) return true;
+        return supported.contains(flashParameterFor(setting));
+    }
+
+    /**
+     * Flaş modunu kameraya uygular. Desteklenmeyen modda veya HAL reddettiğinde
+     * istisna fırlatmaz, {@code false} döner.
+     */
+    static boolean setFlashMode(Camera camera, String parameterMode) {
+        if (camera == null || parameterMode == null) return false;
+        try {
+            Camera.Parameters params = camera.getParameters();
+            if (!Camera.Parameters.FLASH_MODE_OFF.equals(parameterMode)) {
+                List<String> supported = params.getSupportedFlashModes();
+                if (supported == null || !supported.contains(parameterMode)) return false;
+            }
+            if (parameterMode.equals(params.getFlashMode())) return true;
+            params.setFlashMode(parameterMode);
+            camera.setParameters(params);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private static long pixels(Camera.Size size) {

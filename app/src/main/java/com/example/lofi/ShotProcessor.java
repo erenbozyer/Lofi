@@ -40,6 +40,10 @@ public final class ShotProcessor {
     /** ORIG kalite kademesi için piksel sınırı (8 MP). */
     private static final long MP_THRESHOLD = 8L * 1000000L;
 
+    /** Kuyruk kaydı türleri. */
+    private static final String KIND_ORIG = "ORIG";
+    private static final String KIND_LOFI = "LOFI";
+
     /**
      * Son çözülen LUT. Aynı film arka arkaya çekildiğinde .cube dosyası
      * her karede yeniden okunup ayrıştırılmaz.
@@ -73,6 +77,9 @@ public final class ShotProcessor {
 
         final Context app = ctx.getApplicationContext();
         final Handler ui = new Handler(Looper.getMainLooper());
+
+        // Önceki oturumda yayınlanamayan kareler varsa tek arka plan thread'inde dene.
+        PublishQueue.scheduleReplay(app);
 
         new Thread(() -> {
             boolean ok;
@@ -128,6 +135,10 @@ public final class ShotProcessor {
         Bitmap developed = null;
         File effectFile = null;
 
+        // Yayını başarısız olan geçici dosya kuyruğa alınır ve silinmez.
+        boolean keepOrig = false;
+        boolean keepEffect = false;
+
         try {
             // 2) Hafif tek kare denoise: stock kameraya yaklaş, film karakterini koru.
             //    Başarısız olursa orijinal bitmap ile devam edilir.
@@ -153,6 +164,12 @@ public final class ShotProcessor {
             Uri origUri = GalleryPublisher.publish(ctx, origFile,
                     "ORIG_" + now + "_" + suffix + ".jpg");
             if (origUri == null) {
+                // Görüntü kaybolmasın: geçici dosyayı kuyruğa bırak, sonra yeniden dene.
+                keepOrig = true;
+                if (!PublishQueue.enqueue(ctx, origFile,
+                        "ORIG_" + now + "_" + suffix + ".jpg", KIND_ORIG)) {
+                    Log.w(TAG, "orig retained, queue write failed: " + origFile);
+                }
                 throw new IllegalStateException("Orijinal görüntü galeriye kaydedilemedi");
             }
 
@@ -190,13 +207,19 @@ public final class ShotProcessor {
             Uri effUri = GalleryPublisher.publish(ctx, effectFile,
                     "LOFI_" + now + "_" + suffix + ".jpg");
             if (effUri == null) {
+                // Efektli kare de kaybolmasın: kuyruğa bırak, sonra yeniden dene.
+                keepEffect = true;
+                if (!PublishQueue.enqueue(ctx, effectFile,
+                        "LOFI_" + now + "_" + suffix + ".jpg", KIND_LOFI)) {
+                    Log.w(TAG, "lofi retained, queue write failed: " + effectFile);
+                }
                 throw new IllegalStateException("Efektli görüntü galeriye kaydedilemedi");
             }
         } finally {
             if (developed != null) developed.recycle();
             if (bitmap != null) bitmap.recycle();
-            deleteQuietly(origFile);
-            if (effectFile != null) deleteQuietly(effectFile);
+            if (!keepOrig) deleteQuietly(origFile);
+            if (!keepEffect && effectFile != null) deleteQuietly(effectFile);
         }
 
         return "Orijinal + efekt galeriye kaydedildi";

@@ -22,16 +22,25 @@ final class SettingsStore {
     static final boolean DEFAULT_GRID_ENABLED = false;
     static final boolean DEFAULT_SHUTTER_SOUND_ENABLED = true;
 
+    /** Flaş ayarları; kameraya uygulanırken {@code Camera.Parameters} sabitine eşlenir. */
+    static final String FLASH_AUTO = "auto";
+    static final String FLASH_ON = "on";
+    static final String FLASH_OFF = "off";
+    static final String FLASH_TORCH = "torch";
+    static final String DEFAULT_FLASH_MODE = FLASH_AUTO;
+
     private static final String KEY_LENS_ID = "lens_id";
     private static final String KEY_ASPECT_RATIO = "aspect_ratio";
     private static final String KEY_TIMER_SECONDS = "timer_seconds";
     private static final String KEY_JPEG_QUALITY = "jpeg_quality";
     private static final String KEY_GRID_ENABLED = "grid_enabled";
     private static final String KEY_SHUTTER_SOUND_ENABLED = "shutter_sound_enabled";
+    private static final String KEY_FLASH_MODE = "flash_mode";
 
     private static final String[] ASPECT_RATIOS = { "4:3", "16:9", "1:1", "3:2" };
     private static final int[] TIMERS = { 0, 3, 10 };
     private static final int[] JPEG_QUALITIES = { 85, 95 };
+    private static final String[] FLASH_MODES = { FLASH_AUTO, FLASH_ON, FLASH_OFF, FLASH_TORCH };
 
     private final SharedPreferences prefs;
 
@@ -155,9 +164,40 @@ final class SettingsStore {
         prefs.edit().putBoolean(KEY_SHUTTER_SOUND_ENABLED, enabled).apply();
     }
 
+    // ------------------------------------------------------------------
+    // Flaş
+    // ------------------------------------------------------------------
+
+    /**
+     * {@code "auto"}, {@code "on"}, {@code "off"} veya {@code "torch"}.
+     * Varsayılan otomatiktir.
+     */
+    String getFlashMode() {
+        String value;
+        try {
+            value = prefs.getString(KEY_FLASH_MODE, DEFAULT_FLASH_MODE);
+        } catch (ClassCastException e) {
+            return DEFAULT_FLASH_MODE;
+        }
+        return contains(FLASH_MODES, value) ? value : DEFAULT_FLASH_MODE;
+    }
+
+    void setFlashMode(String mode) {
+        prefs.edit().putString(KEY_FLASH_MODE,
+                contains(FLASH_MODES, mode) ? mode : DEFAULT_FLASH_MODE).apply();
+    }
+
     private static boolean contains(int[] values, int target) {
         for (int value : values) {
             if (value == target) return true;
+        }
+        return false;
+    }
+
+    private static boolean contains(String[] values, String target) {
+        if (target == null) return false;
+        for (String value : values) {
+            if (value.equals(target)) return true;
         }
         return false;
     }
