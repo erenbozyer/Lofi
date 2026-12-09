@@ -83,7 +83,8 @@ Lofi/
 │     │  ├─ FilmPickerActivity.java   # Arama, kategori/efekt filtreleri, sonuç döndürme
 │     │  ├─ ShotProcessor.java        # Tek kare: ORIG + LOFI hattı, LUT önbelleği
 │     │  ├─ GalleryPublisher.java     # MediaStore / MediaScanner yayını
-│     │  ├─ PublishQueue.java          # Başarısız yayın kuyruğu + replay     # MediaStore / MediaScanner yayını
+│     │  ├─ PublishQueue.java          # Başarısız yayın kuyruğu + replay
+│     │  ├─ ShareServer.java           # Yerel ağ token korumalı HTTP galeri          # Başarısız yayın kuyruğu + replay     # MediaStore / MediaScanner yayını
 │     │  ├─ GalleryPublisher.java     # MediaStore / MediaScanner yayını
 │     │  ├─ SettingsStore.java         # SharedPreferences: kalıcı kamera ayarları
 │     │  └─ engine/OriginalDenoiser.java # Uyarlanır tek kare luma/kroma denoise
@@ -151,4 +152,4 @@ Lofi/
 - **Önizleme maliyeti:** Canlı filtre ≤480 pikselde, arka planda `preview-filter` thread'inde çalışır (~20 fps, gecikmede kare atlanır). Önizleme artık `WhiteBalance.gains` + WB uygulamasını da yapıyor (kare başına ~1.5–2 ms, %70/30 yumuşatma); sıra çekimle aynıdır: WB → ton → efekt. ORIG denoise uyarlanır hale geldi: 12 MP'de kroma adımı kapalı, ORIG JPEG 92 → süre ~0.30–0.65 sn.
 - **Ayar durumu:** lens/oran/zamanlayıcı/JPEG/ızgara/ses **ve flaş modu** `SettingsStore` üzerinden `SharedPreferences` içinde kalıcıdır. `camera2` + multi-frame denoise/HDR hâlâ teknik borçtur (stock kamera temizliği için uzun vadeli çözüm).
 - **Kod düzeni:** Sorumluluklar `MainActivity` (kamera), `GalleryActivity`, `FilmPickerActivity`, `ShotProcessor`, `Developer`, `GalleryPublisher` ve `engine/` arasında ayrılmıştır. Yeni özellikler bu sınırları büyütmeden eklenmeli; yeni Activity/sınıf eklenince bu dosya ve `AGENTS.md` orkestratör tarafından güncellenmelidir.
-- **Gereksiz yüzey:** `ZXing` bağımlılığı ile `INTERNET` / `ACCESS_WIFI_STATE` izinleri çalışma zamanında kullanılmıyor; QR/barkod veya ağ özelliği eklenmeyecekse kaldırılmalıdır. Bu, APK boyutunu ve izin yüzeyini azaltır.
+- **Ağ yüzeyi:** `ZXing` bağımlılığı kaldırıldı. `INTERNET` / `ACCESS_WIFI_STATE` izinleri `ShareServer` tarafından kullanılıyor: yalnızca yerel ağda, 8024 portunda, rastgele token ile; harici sunucu/host çağrısı yok. Foreground service olmadığından arka planda süreç öldürülebilir.

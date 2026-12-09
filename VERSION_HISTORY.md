@@ -10,6 +10,7 @@ Yeni bir kayıt: en üste eklenir, commit mesajı `[skip ci]` içeriyorsa dökü
 
 | Tarih | Commit | Değişiklik (kısa) | Döküman |
 |---|---|---|---|
+| 2026-12-10 | `d912029` | Wi-Fi paylaşım sunucusu (8024, token, HTML/ZIP) | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-08 | `f767147` | Flaş kontrolü (4 mod) ve galeri yayın kuyruğu | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-08 | `0dcfc39` | Kalıcı ayarlar, testler, önizleme WB ve uyarlanır ORIG kalitesi | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-08 | `12626ea` | ORIG'e hafif denoise; vizörde canlı film/LUT önizlemesi | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |

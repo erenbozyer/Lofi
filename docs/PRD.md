@@ -25,6 +25,7 @@ Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden k�
 - **515 film tarifi:** 451 Lightroom XMP preset + 64 adet 3D `.cube` LUT; Kodak/Fuji klasik stokları, siyah-beyaz ve sinematik görünümler.
 - **Film efekt motoru:** 256 kademeli ton eğrisi, otomatik beyaz denge, sıcaklık/tint, doygunluk+vibrance, gölge/vurgu renk tonlaması, keskinleştirme, deterministik film greni, halation, bloom ve vignette.
 - **3D LUT işleme:** `.cube` LUT'lar trilinear örneklemeyle uygulanır; LUT bir kez ayrıştırılıp önbelleğe alınır.
+- **Wi-Fi paylaşımı:** Yerel ağda 8024 portunda, rastgele token korumalı HTTP galerisi; aynı Wi-Fi'deki cihazlar fotoğrafları görüp indirebilir (tek/thumbnail/ZIP). Fotoğraflar cihazdan dışarı gönderilmez.
 - **Kamera kontrolleri:** Dijital zoom, mevcut lens seçimi, en-boy oranı, 3/10 sn zamanlayıcı, flaş (Otomatik / Açık / Kapalı / El feneri) ve küçük çekim ayarları (JPEG kalitesi, ızgara, deklanşör sesi); manuel EV yok.
 - **Canlı film önizlemesi:** Vizörde seçili film/LUT'un ton ve renk görünümü düşük çözünürlükte gerçek zamanlı gösterilir; çekim sırasında gizlenir.
 - **Temiz görüntü:** Hafif luma/kroma denoise, daha muhafazakâr beyaz denge ve azaltılmış gren/keskinlik/fade ile stock kameraya yaklaşan, film karakterini koruyan çıktı.
@@ -40,7 +41,7 @@ Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden k�
 - Kalıcı ayarlar (`SharedPreferences`) ve `camera2` tabanlı çoklu kare denoise/HDR.
 - Kendi `.cube` dosyasını içe aktarma arayüzü.
 - Cihaza göre kamera yönlendirme ince ayarı.
-- Wi-Fi paylaşım sunucusu.
+- Wi-Fi paylaşım sunucusu kapsama alındı; bkz. Core Features.
 - Düzenleme ve arkadan işleme kuyruğu.
 - Sosyal özellikler ve kullanıcı hesabı.
 
