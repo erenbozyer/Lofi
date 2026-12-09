@@ -118,4 +118,30 @@
     <string name="camera_zoom_out">Uzaklaştır</string>
     <string name="camera_zoom_in">Yakınlaştır</string>
     <string name="camera_zoom_value">%1$.1fx</string>
+
+    <!-- Wi-Fi paylaşımı -->
+    <string name="camera_section_share">WI-FI PAYLAŞIMI</string>
+    <string name="share_start">Başlat</string>
+    <string name="share_stop">Durdur</string>
+    <string name="share_status_off">Kapalı · başlatmak için Başlat\'a dokun</string>
+    <string name="share_hint">Aynı Wi-Fi ağındaki bir cihazın tarayıcısında adresi aç.</string>
+    <string name="share_copied">Adres kopyalandı</string>
+    <string name="share_copy_hint">Dokun · adresi kopyala</string>
+    <string name="share_clip_label">Lofi Wi-Fi adresi</string>
+    <string name="share_copy_description">Paylaşım adresini kopyala</string>
+    <string name="share_no_wifi">Wi-Fi bağlı değil</string>
+    <string name="share_port_busy">8024 portu kullanılamıyor</string>
+    <string name="share_server_error">Sunucu hatası: %1$s</string>
+    <string name="share_error_bad_request">Geçersiz istek</string>
+    <string name="share_error_method">Yalnızca GET destekleniyor</string>
+    <string name="share_error_not_found">Bulunamadı</string>
+    <string name="share_error_gallery">Galeri okunamadı</string>
+    <string name="share_error_thumbnail">Küçük görsel üretilemedi</string>
+    <string name="share_html_title">Lofi · Wi-Fi Paylaşımı</string>
+    <string name="share_html_eyebrow">LOFI · WI-FI</string>
+    <string name="share_html_heading">Wi-Fi Paylaşımı</string>
+    <string name="share_html_meta">%1$d fotoğraf · aynı ağdaki cihazlar için</string>
+    <string name="share_html_zip">Tümünü ZIP indir</string>
+    <string name="share_html_empty">Henüz Lofi fotoğrafı yok</string>
+    <string name="share_html_footer">Yalnızca yerel ağ · fotoğraflar cihazdan yüklenmez</string>
 </resources>

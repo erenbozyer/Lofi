@@ -4,6 +4,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentUris;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -109,6 +111,19 @@ public class MainActivity extends Activity {
     private int countdownRemaining;
 
     // ------------------------------------------------------------------
+    // Wi-Fi paylaşım sunucusu
+    // ------------------------------------------------------------------
+    private ShareServer shareServer;
+    private TextView shareStatusView;
+    private TextView shareHintView;
+    private final ShareServer.Listener shareListener = (running, url, error) ->
+            uiHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                updateShareStatus(running, url, error);
+                if (cameraMenu != null && cameraMenu.isShowing()) fillCameraMenu();
+            });
+
+    // ------------------------------------------------------------------
     // Canlı film önizlemesi (PreviewFilter + tek iş parçacığı)
     // ------------------------------------------------------------------
     private final PreviewFilter previewFilter = new PreviewFilter();
@@ -159,6 +174,7 @@ public class MainActivity extends Activity {
 
         settings = new SettingsStore(this);
         loadStoredSettings();
+        shareServer = new ShareServer(this);
 
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1371,6 +1387,8 @@ public class MainActivity extends Activity {
         cameraMenu = null;
         cameraMenuContent = null;
         cameraMenuScroll = null;
+        shareStatusView = null;
+        shareHintView = null;
     }
 
     private void fillCameraMenu() {
@@ -1388,6 +1406,8 @@ public class MainActivity extends Activity {
                 buildTimerChips(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_settings,
                 buildSettingsChips(), false);
+        addMenuSection(cameraMenuContent, R.string.camera_section_share,
+                buildShareSection(), false);
         if (target != null) {
             target.post(() -> target.scrollTo(0, scrollY));
         }
@@ -1542,6 +1562,88 @@ public class MainActivity extends Activity {
                 chipRow(soundChips), false));
 
         return box;
+    }
+
+    private View buildShareSection() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        boolean running = shareServer != null && shareServer.isRunning();
+        List<TextView> chips = new ArrayList<>();
+        chips.add(menuChip(getString(R.string.share_start), !running, !running,
+                this::startShareServer));
+        chips.add(menuChip(getString(R.string.share_stop), running, running,
+                this::stopShareServer));
+        box.addView(chipRow(chips), new LinearLayout.LayoutParams(MP, WC));
+
+        shareStatusView = text("", 13, c(R.color.lofi_text_secondary), null);
+        shareStatusView.setLineSpacing(dp(2), 1f);
+        shareStatusView.setMaxLines(2);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(MP, WC);
+        statusLp.topMargin = dp(12);
+        box.addView(shareStatusView, statusLp);
+
+        TextView hint = text(getString(R.string.share_hint), 11,
+                c(R.color.lofi_text_muted), null);
+        shareHintView = hint;
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(MP, WC);
+        hintLp.topMargin = dp(4);
+        box.addView(hint, hintLp);
+
+        updateShareStatus(running,
+                shareServer != null ? shareServer.getUrl() : null,
+                shareServer != null ? shareServer.getLastError() : null);
+        return box;
+    }
+
+    private void startShareServer() {
+        if (shareServer == null) shareServer = new ShareServer(this);
+        shareServer.start(shareListener);
+        updateShareStatus(shareServer.isRunning(), shareServer.getUrl(),
+                shareServer.getLastError());
+        fillCameraMenu();
+    }
+
+    private void stopShareServer() {
+        if (shareServer != null) shareServer.stop();
+        updateShareStatus(false, null, null);
+        fillCameraMenu();
+    }
+
+    /** Paylaşım durum satırını günceller; çalışırken adres dokununca kopyalanır. */
+    private void updateShareStatus(boolean running, String url, String error) {
+        if (shareStatusView == null) return;
+
+        if (running && url != null) {
+            shareStatusView.setText(url);
+            shareStatusView.setTextColor(c(R.color.lofi_amber));
+            shareStatusView.setTypeface(medium());
+            shareStatusView.setClickable(true);
+            shareStatusView.setFocusable(true);
+            shareStatusView.setContentDescription(getString(R.string.share_copy_description));
+            shareStatusView.setOnClickListener(v -> copyShareUrl(url));
+            if (shareHintView != null) shareHintView.setText(R.string.share_copy_hint);
+            return;
+        }
+
+        shareStatusView.setOnClickListener(null);
+        shareStatusView.setClickable(false);
+        shareStatusView.setFocusable(false);
+        shareStatusView.setTypeface(null);
+        shareStatusView.setTextColor(c(R.color.lofi_text_secondary));
+        shareStatusView.setContentDescription(null);
+        shareStatusView.setText(error != null
+                ? error : getString(R.string.share_status_off));
+        if (shareHintView != null) shareHintView.setText(R.string.share_hint);
+    }
+
+    private void copyShareUrl(String url) {
+        ClipboardManager clipboard =
+                (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard == null) return;
+        clipboard.setPrimaryClip(
+                ClipData.newPlainText(getString(R.string.share_clip_label), url));
+        Toast.makeText(this, R.string.share_copied, Toast.LENGTH_SHORT).show();
     }
 
     private View settingsRow(int labelRes, View chips, boolean first) {
@@ -2217,5 +2319,9 @@ public class MainActivity extends Activity {
         dismissCameraMenu();
         releaseCamera();
         shutdownPreviewFilter();
+        if (shareServer != null) {
+            shareServer.stop();
+            shareServer = null;
+        }
     }
 }
