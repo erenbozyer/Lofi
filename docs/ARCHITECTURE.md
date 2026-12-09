@@ -76,7 +76,10 @@ Lofi/
 │     │  ├─ presets/film_presets.json # 451 XMP türevi tarif
 │     │  └─ luts/luts.json + 64 .cube # 3D LUT kataloğu ve dosyaları
 │     ├─ java/com/example/lofi/
-│     │  ├─ MainActivity.java         # Kamera, vizör, canlı filtre, izinler, deklanşör
+│     │  ├─ MainActivity.java         # UI, delegasyonlar, durum/galeri/Wi-Fi
+│     │  ├─ CameraController.java      # Arayüz + DTO (SizeWH, LensInfo, FlashMode, Config)
+│     │  ├─ LegacyCameraController.java # Mevcut legacy kamera davranışı (Aşama 0)
+│     │  ├─ SizeChooser.java           # Saf (w,h) boyut/oran seçimi (JVM test edilebilir) # Mevcut legacy kamera davranışı (Aşama 0)         # Kamera, vizör, canlı filtre, izinler, deklanşör
 │     │  ├─ PreviewFilter.java        # Düşük çözünürlüklü canlı film/LUT önizlemesi         # Kamera, zoom/lens/menü, izinler, vizör, deklanşör
 │     │  ├─ CameraControls.java      # Lens listesi, dijital zoom, oran eşlemesi
 │     │  ├─ GalleryActivity.java      # Özel PhotoGrid, animasyonlar, dahili viewer
@@ -146,6 +149,8 @@ Lofi/
 - **Katalog genişletme:** Yeni XMP türevi tarif `assets/presets/film_presets.json` içindeki `presets` dizisine, yeni 3D LUT ise `assets/luts/luts.json` kaydı + eşleşen `.cube` dosyası olarak eklenir. `FilmLibrary` ve `FilmStock.fromJson` genel yükleyici olduğu için Java kodu değişmez; yeni alan şeması eklenirse `FilmStock` güncellenir.
 - **Hesaplama ölçeği:** CPU yoğun iş, 64 satırlık bantlar ve `Math.max(2, Math.min(6, availableProcessors()))` parçalı havuzla yapılır. Yeni efektler satır başına bağımsız veya kurulumda önceden hesaplanmış tablo olarak eklenmeli; satırlar arasında paylaşılan değiştirilebilir durum yaratılmamalıdır.
 - **Bellek sınırı:** Tam boy `ARGB_8888` giriş ve çıkış bitmap'leri aynı anda tutulur; 12 MP karede her biri yaklaşık 48 MB'dir. Kamera, destekliyorsa 12 MP'yi aşmayan en büyük fotoğraf boyutunu seçer; 12 MP üstü yalnızca daha küçük boyut yoksa kullanılır. Daha büyük hedefler, düşük RAM'li eski cihazlarda OOM riski taşır.
+- **Kamera katmanı (Aşama 0):** `CameraController` arayüzü + `LegacyCameraController` uygulaması; `MainActivity` yalnızca ince delegasyon yapar. `ShotProcessor`, `FilmEngine`, `PreviewFilter`, galeri ve Wi-Fi hattı değişmez. Varsayılan davranış legacy\`dir; Camera2 Aşama 1'de bayrakla eklenecek.
+- **Oryantasyon:** `setDisplayOrientation` her `startPreview` öncesinde yeniden uygulanır (oran değişiminde HAL yön sıfırlamasına karşı); 0/180° sensörlerde `updatePreviewLayout` görünen oranı tersine çevirir. 90/270° cihazlarda davranış aynen korunur.
 - **Kamera sınırı:** `android.hardware.Camera` legacy API'dir; üretici HAL farkları, preview/picture boyutu reddi ve odak modu desteği değişkendir. `configureCamera` desteklenen boyutları sırayla dener, ancak Camera2'nin kontrol, oturum ve performans yetenekleri yoktur. Gelecek sürümde `camera2` geçişi ayrı bir mimari iş olarak ele alınmalıdır.
 - **Güvenilirlik:** `PublishQueue` yayın hatasında geçici dosyayı korur ve `pending_publish.json` kuyruğuna ekler (en fazla 20 kayıt, `attempts >= 5` sonrası atlama). İlk çekimde tek seferlik replay iş parçacığı kuyruğu oynatır; MediaStore/scanFile hataları ve süreç ölümünde görüntü kaybı önlenir. ORIG efekten önce yayınlanır.
 - **Test otomasyonu:** `src/test` altında `Lut3D`, `WhiteBalance`, `Noise`, `FilmEngine` JVM testleri; `src/androidTest` altında `FilmStock.fromJson` ve paket adı smoke testi var. `testInstrumentationRunner = AndroidJUnitRunner` tanımlı. CI hâlâ yalnızca `assembleDebug`/`assembleRelease` çalıştırır; testler cihazda/JVM'de manuel koşulur.
