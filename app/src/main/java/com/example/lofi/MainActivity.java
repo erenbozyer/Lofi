@@ -14,11 +14,9 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.ImageFormat;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
-import android.hardware.Camera;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -79,12 +77,56 @@ public class MainActivity extends Activity {
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
 
-    private volatile Camera camera;
+    private CameraController controller;
     private int cameraId = -1;
-    /** startPreview() başarılıysa true; önizleme durdurulunca/bitince false. */
-    private volatile boolean previewRunning;
-    /** Her kamera açılışında artar; eski yakalama geri çağrılarını ayırt eder. */
-    private int cameraSession;
+
+    private final CameraController.Listener cameraListener = new CameraController.Listener() {
+        @Override
+        public void onPreviewFrame(byte[] data, int width, int height) {
+            MainActivity.this.onPreviewFrame(data, width, height);
+        }
+
+        @Override
+        public void onJpegCaptured(byte[] jpeg, int sessionToken) {
+            handleJpegCaptured(jpeg, sessionToken);
+        }
+
+        @Override
+        public void onCaptureFailed(int sessionToken) {
+            handleCaptureFailed(sessionToken);
+        }
+
+        @Override
+        public void onCameraError(String detail) {
+            if (detail == null) {
+                setStatus(getString(R.string.status_no_camera));
+            } else {
+                updateZoomUi();
+                setStatus(getString(R.string.status_camera_error, detail));
+            }
+        }
+
+        @Override
+        public void onPreviewWillStop() {
+            MainActivity.this.detachPreviewFilter();
+        }
+    };
+
+    private PendingCapture pendingCapture;
+
+    private static final class PendingCapture {
+        final FilmLibrary.Entry recipe;
+        final FilmLibrary library;
+        final long seed;
+        final int sessionToken;
+
+        PendingCapture(FilmLibrary.Entry recipe, FilmLibrary library, long seed, int sessionToken) {
+            this.recipe = recipe;
+            this.library = library;
+            this.seed = seed;
+            this.sessionToken = sessionToken;
+        }
+    }
     private SurfaceView preview;
     private TextView filmName;
     private TextView sourceChip;
@@ -146,14 +188,11 @@ public class MainActivity extends Activity {
     private int filterPreviewW;
     private int filterPreviewH;
     private int filterStep = 1;
-    private byte[] filterFrameBuffer;
     private long filterLastFrameAt;
 
     /** 1.0 = dijital zoom yok. */
     private float zoomRatio = 1f;
     private CameraControls.Ratio aspectRatio = CameraControls.RATIO_4_3;
-    private Camera.Size currentPictureSize;
-    private Camera.Size currentPreviewSize;
     private int timerSeconds;
     private int jpegQuality = 95;
     private boolean gridEnabled;
@@ -172,6 +211,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        controller = new LegacyCameraController(this);
         settings = new SettingsStore(this);
         loadStoredSettings();
         shareServer = new ShareServer(this);
@@ -198,13 +238,12 @@ public class MainActivity extends Activity {
         preview.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
-                previewRunning = false;
                 openCamera();
             }
 
             @Override
             public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                if (camera != null && !busy) restartPreview();
+                if (controller.isOpen() && !busy) restartPreview();
             }
 
             @Override
@@ -248,16 +287,11 @@ public class MainActivity extends Activity {
 
     /**
      * Kalıcı kamera ayarlarını okur. Kamera henüz açılmadıysa değerler alanlarda
-     * bekler; {@code openCamera} → {@code configureCamera} bunları uygular.
+     * bekler; {@code openCamera} → {@code controller.open} bunları uygular.
      */
     private void loadStoredSettings() {
         cameraId = settings.getLensId();
-        int cameraCount = 0;
-        try {
-            cameraCount = Camera.getNumberOfCameras();
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Kamera sayısı okunamadı", e);
-        }
+        int cameraCount = controller.getLenses().size();
         if (cameraCount <= 0 || cameraId >= cameraCount) {
             cameraId = SettingsStore.DEFAULT_LENS_ID;
         }
@@ -854,316 +888,48 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void openCamera() {
-        if (camera != null) return;
+        if (controller == null || controller.isOpen()) return;
         if (!hasCameraPermission()) return;
         if (preview == null) return;
 
+        boolean opened;
         try {
-            if (cameraId < 0) cameraId = findBackCamera();
-            Camera opened = cameraId >= 0 ? Camera.open(cameraId) : Camera.open();
-            if (opened == null) {
-                setStatus(getString(R.string.status_no_camera));
-                return;
-            }
-
-            camera = opened;
-            cameraSession++;
-            zoomRatio = 1f;
-            applyShutterSound(opened);
-            configureCamera(opened);
-            syncCurrentSizes();
-            startPreviewSafely();
-            updateZoomUi();
-            if (library != null && recipe != null) setShutterReady(true);
+            opened = controller.open(buildConfig(), preview.getHolder(), cameraListener);
         } catch (Exception e) {
             Log.e(TAG, "Kamera açılamadı", e);
-            releaseBrokenCamera();
             updateZoomUi();
             String detail = e.getMessage() == null ? e.toString() : e.getMessage();
             setStatus(getString(R.string.status_camera_error, detail));
-        }
-    }
-
-    private void releaseBrokenCamera() {
-        cameraSession++;
-        previewRunning = false;
-        Camera broken = camera;
-        camera = null;
-        if (broken != null) {
-            turnOffTorch(broken);
-            try { broken.release(); } catch (Exception ignored) { }
-        }
-    }
-
-    /**
-     * Kamera parametrelerini uygular. Seçilen fotoğraf/önizleme boyutu cihaz
-     * tarafından reddedilirse desteklenen boyutları 12 MP sınırıyla tek tek
-     * dener; hiçbiri olmazsa kamera varsayılanlarıyla devam eder.
-     */
-    private void configureCamera(Camera cam) {
-        int orientation = computeDisplayOrientation();
-        try {
-            cam.setDisplayOrientation(orientation);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Görüntü yönü ayarlanamadı", e);
-        }
-
-        Camera.Parameters base;
-        try {
-            base = cam.getParameters();
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Kamera parametreleri okunamadı", e);
             return;
         }
-
-        List<Camera.Size> pictureSizes = null;
-        List<Camera.Size> previewSizes = null;
-        try { pictureSizes = base.getSupportedPictureSizes(); }
-        catch (RuntimeException e) { Log.w(TAG, "Fotoğraf boyutları okunamadı", e); }
-        try { previewSizes = base.getSupportedPreviewSizes(); }
-        catch (RuntimeException e) { Log.w(TAG, "Önizleme boyutları okunamadı", e); }
-
-        Camera.Size picture = CameraControls.pictureSizeFor(pictureSizes, aspectRatio);
-        if (picture == null) picture = choosePictureSize(pictureSizes);
-        Camera.Size previewSize = choosePreviewSize(previewSizes, aspectRatio);
-
-        if (tryApplyParameters(cam, base, picture, previewSize, orientation)) return;
-
-        // İlk kombinasyon reddedildi: desteklenen her fotoğraf boyutunu dene.
-        if (pictureSizes != null) {
-            for (Camera.Size size : pictureSizes) {
-                if (size == null) continue;
-                if ((long) size.width * size.height > 12000000L) continue;
-                if (picture != null && size.width == picture.width
-                        && size.height == picture.height) {
-                    continue; // zaten denendi
-                }
-                Camera.Parameters candidate;
-                try {
-                    candidate = cam.getParameters();
-                } catch (RuntimeException e) {
-                    continue;
-                }
-                // Önizleme boyutunu değiştirmeyerek çakışan kombinasyonlardan kaçın.
-                if (tryApplyParameters(cam, candidate, size, null, orientation)) return;
-            }
-        }
-
-        // Son çare: kamera varsayılan parametreleriyle devam et.
-        try {
-            Camera.Parameters fallback = cam.getParameters();
-            try {
-                fallback.setPreviewFormat(ImageFormat.NV21);
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Önizleme formatı ayarlanamadı", e);
-            }
-            applyFlashModeToParams(fallback);
-            fallback.setJpegQuality(jpegQuality);
-            fallback.setRotation(orientation);
-            cam.setParameters(fallback);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Kamera varsayılan parametrelerle ayarlanamadı", e);
-        }
+        if (opened) postOpenSync();
     }
 
-    private boolean tryApplyParameters(Camera cam, Camera.Parameters params,
-                                       Camera.Size picture, Camera.Size previewSize,
-                                       int orientation) {
-        try {
-            if (previewSize != null) {
-                params.setPreviewSize(previewSize.width, previewSize.height);
-            }
-            if (picture != null) {
-                params.setPictureSize(picture.width, picture.height);
-            }
-            // Canlı film önizlemesi NV21 kareleri okur; desteklenmeyen bir
-            // birleşimde setParameters aşağıdaki catch'e düşer.
-            try {
-                params.setPreviewFormat(ImageFormat.NV21);
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Önizleme formatı ayarlanamadı", e);
-            }
-            applyFlashModeToParams(params);
-            params.setJpegQuality(jpegQuality);
-            List<String> focusModes = params.getSupportedFocusModes();
-            if (focusModes != null
-                    && focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)) {
-                params.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE);
-            }
-            params.setRotation(orientation);
-            cam.setParameters(params);
-            return true;
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Kamera parametreleri uygulanamadı", e);
-            return false;
-        }
+    private CameraController.Config buildConfig() {
+        int ratioW = aspectRatio != null ? aspectRatio.width : CameraControls.RATIO_4_3.width;
+        int ratioH = aspectRatio != null ? aspectRatio.height : CameraControls.RATIO_4_3.height;
+        return new CameraController.Config(cameraId, ratioW, ratioH, jpegQuality,
+                CameraController.FlashMode.fromSetting(flashMode), shutterSoundEnabled);
     }
 
-    private int computeDisplayOrientation() {
-        Camera.CameraInfo info = new Camera.CameraInfo();
-        try {
-            Camera.getCameraInfo(cameraId >= 0 ? cameraId : 0, info);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Kamera bilgisi okunamadı", e);
-            return 0;
-        }
-        int degrees = getWindowManager().getDefaultDisplay().getRotation() * 90;
-        if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
-            int result = (info.orientation + degrees) % 360;
-            return (360 - result) % 360;
-        }
-        return (info.orientation - degrees + 360) % 360;
-    }
-
-    private int findBackCamera() {
-        int count = Camera.getNumberOfCameras();
-        Camera.CameraInfo info = new Camera.CameraInfo();
-        for (int i = 0; i < count; i++) {
-            Camera.getCameraInfo(i, info);
-            if (info.facing == Camera.CameraInfo.CAMERA_FACING_BACK) return i;
-        }
-        return count > 0 ? 0 : -1;
-    }
-
-    private Camera.Size choosePictureSize(List<Camera.Size> sizes) {
-        if (sizes == null || sizes.isEmpty()) return null;
-        Camera.Size best = null;
-        long bestPixels = 0;
-        for (Camera.Size size : sizes) {
-            long pixels = (long) size.width * size.height;
-            if (pixels <= 12000000L && pixels > bestPixels) {
-                best = size;
-                bestPixels = pixels;
-            }
-        }
-        if (best == null) {
-            for (Camera.Size size : sizes) {
-                long pixels = (long) size.width * size.height;
-                if (pixels > bestPixels) {
-                    best = size;
-                    bestPixels = pixels;
-                }
-            }
-        }
-        return best;
-    }
-
-    private Camera.Size choosePreviewSize(List<Camera.Size> sizes,
-                                          CameraControls.Ratio ratio) {
-        if (sizes == null || sizes.isEmpty()) return null;
-        DisplayMetrics metrics = getResources().getDisplayMetrics();
-        double target = ratio != null
-                ? ratio.value
-                : (double) Math.max(metrics.widthPixels, metrics.heightPixels)
-                / Math.max(1, Math.min(metrics.widthPixels, metrics.heightPixels));
-
-        Camera.Size best = null;
-        double bestDiff = Double.MAX_VALUE;
-        long bestPixels = 0;
-        for (Camera.Size size : sizes) {
-            long pixels = (long) size.width * size.height;
-            if (pixels > 1920L * 1080L) continue;
-            double sizeRatio = (double) Math.max(size.width, size.height)
-                    / Math.max(1, Math.min(size.width, size.height));
-            double diff = Math.abs(sizeRatio - target);
-            if (best == null || diff < bestDiff - 0.001
-                    || (Math.abs(diff - bestDiff) <= 0.001 && pixels > bestPixels)) {
-                best = size;
-                bestDiff = diff;
-                bestPixels = pixels;
-            }
-        }
-        return best != null ? best : sizes.get(0);
-    }
-
-    private void applyShutterSound(Camera cam) {
-        if (cam == null) return;
-        try {
-            cam.enableShutterSound(shutterSoundEnabled);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Deklanşör sesi ayarlanamadı", e);
-        }
-    }
-
-    private void applyJpegQuality() {
-        Camera cam = camera;
-        if (cam == null || busy) return;
-        try {
-            Camera.Parameters params = cam.getParameters();
-            params.setJpegQuality(jpegQuality);
-            cam.setParameters(params);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "JPEG kalitesi uygulanamadı", e);
-        }
+    /** Açılış sonrası boyutları/zoom'u senkronlar ve deklanşörü hazırlar. */
+    private void postOpenSync() {
+        syncFromController();
+        updateZoomUi();
+        if (library != null && recipe != null) setShutterReady(true);
     }
 
     // ------------------------------------------------------------------
     // Flaş
     // ------------------------------------------------------------------
 
-    /**
-     * Seçili flaş modunu kamera parametrelerine iliştirir. El feneri burada
-     * uygulanmaz; vizör başladıktan sonra {@link #restoreTorchIfSelected}
-     * açar. Mod desteklenmiyorsa güvenli biçimde kapalıya düşer.
-     *
-     * @return seçili mod parametrelere yazıldıysa true
-     */
-    private boolean applyFlashModeToParams(Camera.Parameters params) {
-        if (params == null || SettingsStore.FLASH_TORCH.equals(flashMode)) return false;
-        String desired = CameraControls.flashParameterFor(flashMode);
-        try {
-            List<String> supported = params.getSupportedFlashModes();
-            if (supported == null) return false;
-            if (supported.contains(desired)) {
-                params.setFlashMode(desired);
-                return true;
-            }
-            if (!SettingsStore.FLASH_OFF.equals(flashMode)
-                    && supported.contains(Camera.Parameters.FLASH_MODE_OFF)) {
-                params.setFlashMode(Camera.Parameters.FLASH_MODE_OFF);
-            }
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Flaş modu parametrelere uygulanamadı", e);
-        }
-        return false;
-    }
-
-    /** El feneri seçiliyse ve kamera henüz fenerde değilse torcu yeniden açar. */
-    private void restoreTorchIfSelected(Camera cam) {
-        if (cam == null || cam != camera) return;
-        if (!SettingsStore.FLASH_TORCH.equals(flashMode)) return;
-        try {
-            if (Camera.Parameters.FLASH_MODE_TORCH.equals(
-                    cam.getParameters().getFlashMode())) {
-                return;
-            }
-        } catch (RuntimeException e) {
-            return;
-        }
-        CameraControls.setFlashMode(cam, Camera.Parameters.FLASH_MODE_TORCH);
-    }
-
-    /** El fenerini söndürür; HAL reddederse sessizce loglar. */
-    private void turnOffTorch(Camera cam) {
-        if (cam == null) return;
-        try {
-            Camera.Parameters params = cam.getParameters();
-            if (!Camera.Parameters.FLASH_MODE_TORCH.equals(params.getFlashMode())) return;
-            params.setFlashMode(Camera.Parameters.FLASH_MODE_OFF);
-            cam.setParameters(params);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "El feneri kapatılamadı", e);
-        }
-    }
-
     /** Seçimi kaydeder ve açık kameraya uygular; HAL reddederse durum satırı bilgilendirir. */
     private void selectFlashMode(String mode) {
         if (busy || countdownActive) return;
         flashMode = mode;
         settings.setFlashMode(mode);
-        boolean applied = CameraControls.setFlashMode(camera,
-                CameraControls.flashParameterFor(mode));
-        if (camera != null && !applied) {
+        boolean applied = controller.setFlash(CameraController.FlashMode.fromSetting(mode));
+        if (controller.isOpen() && !applied) {
             setStatus(getString(R.string.camera_flash_failed));
         }
         fillCameraMenu();
@@ -1171,32 +937,38 @@ public class MainActivity extends Activity {
 
     /** Seçilen lensi açar; eski kamera güvenli biçimde bırakılır. */
     private void switchCamera(int id) {
-        if (id == cameraId && camera != null) return;
+        if (controller == null) return;
+        if (id == cameraId && controller.isOpen()) return;
         if (busy || countdownActive) return;
+        detachPreviewFilter();
         cameraId = id;
-        releaseCamera();
         zoomRatio = 1f;
-        openCamera();
+        boolean opened = controller.selectLens(id);
+        if (opened) postOpenSync();
         updateZoomUi();
     }
 
-    /** Kamera parametrelerindeki gerçek boyutları okuyup vizörü yeniden ölçer. */
-    private void syncCurrentSizes() {
-        Camera cam = camera;
-        if (cam == null) {
-            updatePreviewLayout();
-            return;
-        }
-        try {
-            Camera.Parameters params = cam.getParameters();
-            currentPreviewSize = params.getPreviewSize();
-            currentPictureSize = params.getPictureSize();
-            CameraControls.Ratio actual = CameraControls.ratioFor(currentPictureSize);
-            if (actual != null) aspectRatio = actual;
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Kamera boyutları okunamadı", e);
+    /** Denetleyicideki gerçek boyutları okuyup vizörü yeniden ölçer. */
+    private void syncFromController() {
+        if (controller != null && controller.isOpen()) {
+            CameraController.SizeWH picture = controller.getPictureSize();
+            if (picture != null) {
+                CameraControls.Ratio actual = ratioForAspect(
+                        CameraController.SizeWH.aspectOf(picture.width, picture.height));
+                if (actual != null) aspectRatio = actual;
+            }
+            cameraId = controller.getCurrentLensId();
+            zoomRatio = controller.getZoom();
         }
         updatePreviewLayout();
+    }
+
+    private static CameraControls.Ratio ratioForAspect(double aspect) {
+        if (aspect <= 0) return null;
+        for (CameraControls.Ratio ratio : CameraControls.RATIOS) {
+            if (Math.abs(ratio.value - aspect) <= 0.02) return ratio;
+        }
+        return null;
     }
 
     /**
@@ -1210,11 +982,18 @@ public class MainActivity extends Activity {
         int screenWidth = Math.max(1, metrics.widthPixels);
         int screenHeight = Math.max(1, metrics.heightPixels);
 
+        boolean orientationKnown = controller != null && controller.isOpen();
+        int displayOrientation = orientationKnown ? controller.getDisplayOrientation() : 90;
+        boolean rotated = displayOrientation == 90 || displayOrientation == 270;
+
         double frameRatio = aspectRatio != null ? aspectRatio.value : 4.0 / 3.0;
-        if (currentPictureSize != null) {
-            double actual = CameraControls.aspectOf(currentPictureSize);
+        CameraController.SizeWH picture = controller != null ? controller.getPictureSize() : null;
+        if (picture != null) {
+            double actual = CameraController.SizeWH.aspectOf(picture.width, picture.height);
             if (actual > 0) frameRatio = actual;
         }
+        // 0/180° sensörlerde görüntü doğal yatay kalır; çerçeveyi ona uyarla.
+        if (orientationKnown && !rotated && frameRatio > 0) frameRatio = 1.0 / frameRatio;
 
         int frameWidth = screenWidth;
         int frameHeight = (int) Math.round(screenWidth * frameRatio);
@@ -1223,10 +1002,14 @@ public class MainActivity extends Activity {
             frameWidth = (int) Math.round(screenHeight / frameRatio);
         }
 
-        double previewRatio = currentPreviewSize != null
-                ? CameraControls.aspectOf(currentPreviewSize)
+        CameraController.SizeWH previewSize = controller != null ? controller.getPreviewSize() : null;
+        double previewRatio = previewSize != null
+                ? CameraController.SizeWH.aspectOf(previewSize.width, previewSize.height)
                 : frameRatio;
         if (previewRatio <= 0) previewRatio = frameRatio;
+        if (orientationKnown && !rotated && previewSize != null && previewRatio > 0) {
+            previewRatio = 1.0 / previewRatio;
+        }
 
         int holderWidth = frameWidth;
         int holderHeight = (int) Math.round(frameWidth * previewRatio);
@@ -1246,25 +1029,20 @@ public class MainActivity extends Activity {
                 new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                     @Override
                     public boolean onScale(ScaleGestureDetector gesture) {
-                        if (camera == null || busy) return false;
+                        if (controller == null || !controller.isOpen() || busy) return false;
                         applyZoomFactor(gesture.getScaleFactor());
                         return true;
                     }
                 });
         preview.setOnTouchListener((v, event) -> {
-            if (camera != null && !busy) detector.onTouchEvent(event);
+            if (controller != null && controller.isOpen() && !busy) detector.onTouchEvent(event);
             return true;
         });
     }
 
     private void applyZoomFactor(float factor) {
-        if (factor <= 0f || camera == null || busy) return;
-        float max = CameraControls.maxZoomRatio(camera);
-        if (max <= 1.001f) return;
-        float target = zoomRatio * factor;
-        if (target < 1f) target = 1f;
-        if (target > max) target = max;
-        float actual = CameraControls.setZoomRatio(camera, target);
+        if (factor <= 0f || controller == null || !controller.isOpen() || busy) return;
+        float actual = controller.setZoom(zoomRatio * factor);
         if (actual > 0f) {
             zoomRatio = actual;
             updateZoomUi();
@@ -1276,8 +1054,8 @@ public class MainActivity extends Activity {
             zoomLabel.setText(String.format(Locale.US,
                     getString(R.string.camera_zoom_value), zoomRatio));
         }
-        boolean supported = camera != null && CameraControls.isZoomSupported(camera);
-        float max = supported ? CameraControls.maxZoomRatio(camera) : 1f;
+        boolean supported = controller != null && controller.isZoomSupported();
+        float max = supported ? controller.getMaxZoom() : 1f;
         setZoomButtonState(zoomOutButton, supported && !busy && zoomRatio > 1.001f);
         setZoomButtonState(zoomInButton, supported && !busy && zoomRatio < max - 0.001f);
     }
@@ -1294,54 +1072,22 @@ public class MainActivity extends Activity {
      */
     private boolean applyAspectRatio(CameraControls.Ratio ratio) {
         if (ratio == null) return false;
-        Camera cam = camera;
-        if (cam == null) {
+        if (controller == null || !controller.isOpen()) {
             aspectRatio = ratio;
             updatePreviewLayout();
             return true;
         }
         if (busy) return false;
 
-        Camera.Parameters params;
-        List<Camera.Size> pictureSizes;
-        List<Camera.Size> previewSizes;
-        try {
-            params = cam.getParameters();
-            pictureSizes = params.getSupportedPictureSizes();
-            previewSizes = params.getSupportedPreviewSizes();
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Oran için kamera parametreleri okunamadı", e);
-            return false;
-        }
-
-        Camera.Size picture = CameraControls.pictureSizeFor(pictureSizes, ratio);
-        if (picture == null) {
+        boolean applied = controller.setAspectRatio(
+                new CameraController.SizeWH(ratio.width, ratio.height));
+        if (!applied) {
             setStatus(getString(R.string.camera_ratio_unavailable));
-            return false;
-        }
-        Camera.Size previewSize = CameraControls.previewSizeFor(previewSizes, ratio);
-        if (previewSize == null) previewSize = choosePreviewSize(previewSizes, ratio);
-
-        previewRunning = false;
-        detachPreviewFilter();
-        try { cam.stopPreview(); } catch (Exception ignored) { }
-        try {
-            if (previewSize != null) {
-                params.setPreviewSize(previewSize.width, previewSize.height);
-            }
-            params.setPictureSize(picture.width, picture.height);
-            params.setJpegQuality(jpegQuality);
-            cam.setParameters(params);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Oran uygulanamadı", e);
-            setStatus(getString(R.string.camera_ratio_unavailable));
-            startPreviewSafely();
             return false;
         }
 
         aspectRatio = ratio;
-        syncCurrentSizes();
-        startPreviewSafely();
+        syncFromController();
         return true;
     }
 
@@ -1414,18 +1160,18 @@ public class MainActivity extends Activity {
     }
 
     private View buildLensChips() {
-        List<CameraControls.Lens> lenses = CameraControls.lenses();
+        List<CameraController.LensInfo> lenses = controller.getLenses();
         List<TextView> chips = new ArrayList<>();
         int back = 0;
         int front = 0;
         int extra = 2;
-        for (CameraControls.Lens lens : lenses) {
+        for (CameraController.LensInfo lens : lenses) {
             final int id = lens.id;
             String label;
-            if (lens.facing == Camera.CameraInfo.CAMERA_FACING_BACK && back == 0) {
+            if (lens.facing == CameraController.LensInfo.FACING_BACK && back == 0) {
                 label = getString(R.string.camera_lens_main);
                 back++;
-            } else if (lens.facing == Camera.CameraInfo.CAMERA_FACING_FRONT && front == 0) {
+            } else if (lens.facing == CameraController.LensInfo.FACING_FRONT && front == 0) {
                 label = getString(R.string.camera_lens_front);
                 front++;
             } else {
@@ -1433,7 +1179,7 @@ public class MainActivity extends Activity {
             }
             chips.add(menuChip(label, id == cameraId, !busy, () -> {
                 switchCamera(id);
-                if (camera != null && cameraId == id) settings.setLensId(id);
+                if (controller.isOpen() && controller.getCurrentLensId() == id) settings.setLensId(id);
                 fillCameraMenu();
             }));
         }
@@ -1444,21 +1190,15 @@ public class MainActivity extends Activity {
     }
 
     private View buildRatioChips() {
-        List<CameraControls.Ratio> supported = null;
-        Camera cam = camera;
-        if (cam != null) {
-            try {
-                List<Camera.Size> sizes = cam.getParameters().getSupportedPictureSizes();
-                List<CameraControls.Ratio> found = CameraControls.supportedRatios(sizes);
-                if (!found.isEmpty()) supported = found;
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Desteklenen oranlar okunamadı", e);
-            }
+        List<CameraController.SizeWH> supported = null;
+        if (controller.isOpen()) {
+            List<CameraController.SizeWH> found = controller.getSupportedAspectRatios();
+            if (found != null && !found.isEmpty()) supported = found;
         }
 
         List<TextView> chips = new ArrayList<>();
         for (CameraControls.Ratio ratio : CameraControls.RATIOS) {
-            boolean available = supported == null || supported.contains(ratio);
+            boolean available = supported == null || containsRatio(supported, ratio);
             boolean selected = aspectRatio != null
                     && Math.abs(ratio.value - aspectRatio.value) < 0.001;
             chips.add(menuChip(getString(ratio.labelRes), selected,
@@ -1472,8 +1212,18 @@ public class MainActivity extends Activity {
         return chipRow(chips);
     }
 
+    private static boolean containsRatio(List<CameraController.SizeWH> supported,
+                                         CameraControls.Ratio ratio) {
+        for (CameraController.SizeWH candidate : supported) {
+            if (candidate.width == ratio.width && candidate.height == ratio.height) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private View buildFlashChips() {
-        List<String> supported = CameraControls.supportedFlashModes(camera);
+        List<CameraController.FlashMode> supported = controller.getSupportedFlashModes();
         String[] modes = { SettingsStore.FLASH_AUTO, SettingsStore.FLASH_ON,
                 SettingsStore.FLASH_OFF, SettingsStore.FLASH_TORCH };
         int[] labels = { R.string.camera_flash_auto, R.string.camera_option_on,
@@ -1481,7 +1231,9 @@ public class MainActivity extends Activity {
         List<TextView> chips = new ArrayList<>();
         for (int i = 0; i < modes.length; i++) {
             final String mode = modes[i];
-            boolean available = CameraControls.isFlashSettingAvailable(supported, mode);
+            boolean available = supported == null
+                    || SettingsStore.FLASH_OFF.equals(mode)
+                    || supported.contains(CameraController.FlashMode.fromSetting(mode));
             chips.add(menuChip(getString(labels[i]), mode.equals(flashMode),
                     available && !busy && !countdownActive, () -> selectFlashMode(mode)));
         }
@@ -1514,14 +1266,14 @@ public class MainActivity extends Activity {
                 !busy, () -> {
                     jpegQuality = 85;
                     settings.setJpegQuality(85);
-                    applyJpegQuality();
+                    controller.setJpegQuality(85);
                     fillCameraMenu();
                 }));
         jpegChips.add(menuChip(getString(R.string.camera_jpeg_95), jpegQuality == 95,
                 !busy, () -> {
                     jpegQuality = 95;
                     settings.setJpegQuality(95);
-                    applyJpegQuality();
+                    controller.setJpegQuality(95);
                     fillCameraMenu();
                 }));
         box.addView(settingsRow(R.string.camera_setting_jpeg,
@@ -1548,14 +1300,14 @@ public class MainActivity extends Activity {
                 !shutterSoundEnabled, !busy, () -> {
                     shutterSoundEnabled = false;
                     settings.setShutterSoundEnabled(false);
-                    applyShutterSound(camera);
+                    controller.setShutterSoundEnabled(false);
                     fillCameraMenu();
                 }));
         soundChips.add(menuChip(getString(R.string.camera_option_on),
                 shutterSoundEnabled, !busy, () -> {
                     shutterSoundEnabled = true;
                     settings.setShutterSoundEnabled(true);
-                    applyShutterSound(camera);
+                    controller.setShutterSoundEnabled(true);
                     fillCameraMenu();
                 }));
         box.addView(settingsRow(R.string.camera_setting_sound,
@@ -1741,7 +1493,7 @@ public class MainActivity extends Activity {
             shoot();
             return;
         }
-        if (camera == null || library == null || recipe == null
+        if (!controller.isOpen() || library == null || recipe == null
                 || !hasStoragePermission()) {
             // shoot() aynı guard'ları kullanıp doğru durum mesajını gösterir.
             shoot();
@@ -1788,7 +1540,7 @@ public class MainActivity extends Activity {
             return;
         }
         stopCountdown();
-        setShutterReady(camera != null);
+        setShutterReady(controller.isOpen());
         setStatus(getString(R.string.status_ready));
     }
 
@@ -1815,22 +1567,7 @@ public class MainActivity extends Activity {
     private void releaseCamera() {
         stopCountdown();
         detachPreviewFilter();
-        // Oturum numarasını artır; eski yakalama geri çağrıları yeni oturuma
-        // ait görünmesin.
-        cameraSession++;
-        previewRunning = false;
-        Camera cam = camera;
-        camera = null;
-        currentPreviewSize = null;
-        currentPictureSize = null;
-        if (cam != null) {
-            // El feneri açık kaldıysa serbest bırakmadan önce söndür.
-            turnOffTorch(cam);
-            try { cam.stopPreview(); } catch (Exception ignored) { }
-            try { cam.setPreviewCallbackWithBuffer(null); } catch (Exception ignored) { }
-            try { cam.setPreviewCallback(null); } catch (Exception ignored) { }
-            try { cam.release(); } catch (Exception ignored) { }
-        }
+        if (controller != null) controller.release();
         // Kamera oturumu bitti; eski bir yakalama geri çağrısı kalan olsa bile
         // yeni oturumun deklanşörünü kilitlemesin.
         busy = false;
@@ -1839,58 +1576,15 @@ public class MainActivity extends Activity {
 
     /**
      * Önizlemeyi yalnızca kamera ve geçerli bir yüzey varken başlatır.
-     * Başarı durumunu {@link #previewRunning} bayrağına yansıtır.
      */
     private boolean startPreviewSafely() {
-        Camera cam = camera;
-        if (cam == null || preview == null) {
-            previewRunning = false;
-            return false;
-        }
-        SurfaceHolder holder = preview.getHolder();
-        if (holder == null || holder.getSurface() == null
-                || !holder.getSurface().isValid()) {
-            previewRunning = false;
-            return false;
-        }
-        if (!previewRunning) {
-            try {
-                cam.setPreviewDisplay(holder);
-            } catch (Exception e) {
-                Log.w(TAG, "Önizleme yüzeyi ayarlanamadı", e);
-            }
-        }
-        try {
-            cam.startPreview();
-            previewRunning = true;
-        } catch (Exception e) {
-            previewRunning = false;
-            Log.w(TAG, "startPreview başarısız", e);
-            return false;
-        }
-        attachPreviewFilter();
-        restoreTorchIfSelected(cam);
-        return true;
+        if (controller == null || !controller.isOpen() || preview == null) return false;
+        return controller.startPreview();
     }
 
     private void restartPreview() {
-        if (camera == null || isFinishing()) {
-            previewRunning = false;
-            return;
-        }
+        if (controller == null || !controller.isOpen() || isFinishing()) return;
         startPreviewSafely();
-    }
-
-    /** Başarısız bir takePicture sonrası önizlemeyi yeniden kurar. */
-    private boolean recoverPreviewForRetry(Camera shotCamera, int shotSession) {
-        if (camera != shotCamera || cameraSession != shotSession) return false;
-        previewRunning = false;
-        try {
-            camera.stopPreview();
-        } catch (Exception ignored) {
-            // Zaten durmuş olabilir.
-        }
-        return startPreviewSafely();
     }
 
     // ------------------------------------------------------------------
@@ -1925,80 +1619,8 @@ public class MainActivity extends Activity {
         });
     }
 
-    /**
-     * Önizleme başladığında kareleri tamponla ister. Kare boyutu uzun kenarı
-     * {@link #FILTER_MAX_SIDE} ile sınırlayacak adımla örneklenir.
-     */
-    private void attachPreviewFilter() {
-        Camera cam = camera;
-        if (cam == null || previewFilterView == null || currentPreviewSize == null) return;
-
-        final int w = currentPreviewSize.width;
-        final int h = currentPreviewSize.height;
-        if (w <= 0 || h <= 0) return;
-
-        int format;
-        try {
-            format = cam.getParameters().getPreviewFormat();
-        } catch (RuntimeException e) {
-            return;
-        }
-        if (format != ImageFormat.NV21) {
-            Log.w(TAG, "Önizleme formatı NV21 değil, filtre kapalı: " + format);
-            return;
-        }
-
-        int step = (int) Math.ceil(Math.max(w, h) / (double) FILTER_MAX_SIDE);
-        if (step < 1) step = 1;
-        final int ow = (w + step - 1) / step;
-        final int oh = (h + step - 1) / step;
-        if (ow <= 0 || oh <= 0) return;
-
-        if (filterSamples == null || filterSampleW != ow || filterSampleH != oh) {
-            try {
-                filterSamples = new byte[ow * oh * 3];
-                filterPixels = new int[ow * oh];
-                filterBitmaps[0] = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
-                filterBitmaps[1] = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Önizleme karesi için bellek ayrılamadı", e);
-                filterSamples = null;
-                filterPixels = null;
-                return;
-            }
-            filterBitmapIndex = 0;
-            filterSampleW = ow;
-            filterSampleH = oh;
-            // Önceki boyutun karesi görünmesin.
-            hidePreviewFilter();
-        }
-        filterStep = step;
-        filterPreviewW = w;
-        filterPreviewH = h;
-
-        final int needed = w * h * 3 / 2;
-        if (filterFrameBuffer == null || filterFrameBuffer.length != needed) {
-            filterFrameBuffer = new byte[needed];
-        }
-
-        try {
-            cam.setPreviewCallbackWithBuffer(this::onPreviewFrame);
-            cam.addCallbackBuffer(filterFrameBuffer);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Önizleme geri çağrısı kurulamadı", e);
-        }
-    }
-
-    /** Önizleme durunca geri çağrıyı ve katmanı temizler. */
+    /** Önizleme filtresi katmanını temizler; donanım geri çağrısı denetleyicidedir. */
     private void detachPreviewFilter() {
-        Camera cam = camera;
-        if (cam != null) {
-            try {
-                cam.setPreviewCallbackWithBuffer(null);
-            } catch (RuntimeException ignored) {
-                // Kamera kapanmış olabilir.
-            }
-        }
         filterGeneration++;
         filterInFlight = false;
         filterLastFrameAt = 0L;
@@ -2006,60 +1628,90 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Kamera iş parçacığından gelen kare. Burada yalnızca küçük bir örnek
+     * Denetleyiciden gelen kare. Burada yalnızca küçük bir örnek
      * kopyalanır; YUV dönüşümü ve efekt {@code preview-filter} iş
-     * parçacığında yapılır. Tampon her durumda kameraya geri verilir.
+     * parçacığında yapılır. Tampon denetleyici tarafından geri verilir.
      */
-    private void onPreviewFrame(byte[] data, Camera cam) {
-        try {
-            if (cam == null || data == null) return;
-            if (cam != camera || !previewRunning) return;
-            if (busy) {
-                // Çekim/kayıt sırasında CPU'yu lab hattına bırak; vizör canlı kalsın.
-                if (previewFilterView != null
-                        && previewFilterView.getVisibility() == View.VISIBLE) {
-                    hidePreviewFilter();
-                }
-                return;
+    private void onPreviewFrame(byte[] data, int width, int height) {
+        if (data == null || width <= 0 || height <= 0) return;
+        if (controller == null || !controller.isOpen() || !controller.isPreviewRunning()) return;
+        if (busy) {
+            // Çekim/kayıt sırasında CPU'yu lab hattına bırak; vizör canlı kalsın.
+            if (previewFilterView != null
+                    && previewFilterView.getVisibility() == View.VISIBLE) {
+                hidePreviewFilter();
             }
-            if (filterInFlight || !filterPrepared
-                    || filterSamples == null || filterPixels == null) return;
-
-            final int w = filterPreviewW;
-            final int h = filterPreviewH;
-            if (w <= 0 || h <= 0 || data.length < w * h * 3 / 2) return;
-
-            final long now = SystemClock.uptimeMillis();
-            if (now - filterLastFrameAt < FILTER_FRAME_INTERVAL_MS) return;
-            filterLastFrameAt = now;
-
-            final int ow = filterSampleW;
-            final int oh = filterSampleH;
-            final byte[] samples = filterSamples;
-            downsampleNv21(data, w, h, filterStep, samples, ow, oh);
-
-            final int[] pixels = filterPixels;
-            final Bitmap target = filterBitmaps[filterBitmapIndex];
-            if (pixels == null || target == null) return;
-            filterBitmapIndex ^= 1;
-
-            final int generation = filterGeneration;
-            final Handler handler = filterHandler;
-            if (handler == null) return;
-
-            filterInFlight = true;
-            if (!handler.post(() -> renderFilterFrame(samples, ow, oh, pixels, target, generation))) {
-                filterInFlight = false;
-            }
-        } finally {
-            if (data != null && cam != null && cam == camera) {
-                try {
-                    cam.addCallbackBuffer(data);
-                } catch (RuntimeException ignored) {
-                    // Kamera kapanmış olabilir.
-                }
-            }
+            return;
         }
+        if (filterInFlight || !filterPrepared) return;
+        if (data.length < width * height * 3 / 2) return;
+        if (!ensureFilterSamples(width, height)) return;
+        if (filterSamples == null || filterPixels == null) return;
+
+        final long now = SystemClock.uptimeMillis();
+        if (now - filterLastFrameAt < FILTER_FRAME_INTERVAL_MS) return;
+        filterLastFrameAt = now;
+
+        final int ow = filterSampleW;
+        final int oh = filterSampleH;
+        final byte[] samples = filterSamples;
+        downsampleNv21(data, width, height, filterStep, samples, ow, oh);
+
+        final int[] pixels = filterPixels;
+        final Bitmap target = filterBitmaps[filterBitmapIndex];
+        if (pixels == null || target == null) return;
+        filterBitmapIndex ^= 1;
+
+        final int generation = filterGeneration;
+        final Handler handler = filterHandler;
+        if (handler == null) return;
+
+        filterInFlight = true;
+        if (!handler.post(() -> renderFilterFrame(samples, ow, oh, pixels, target, generation))) {
+            filterInFlight = false;
+        }
+    }
+
+    /**
+     * Kare boyutuna göre örnek tamponlarını hazırlar. Boyut değiştiyse eski
+     * kare gizlenir; bellek ayrılamazsa aynı boyutta yeniden denenmez.
+     */
+    private boolean ensureFilterSamples(int w, int h) {
+        if (w == filterPreviewW && h == filterPreviewH) {
+            return filterSamples != null;
+        }
+
+        int step = (int) Math.ceil(Math.max(w, h) / (double) FILTER_MAX_SIDE);
+        if (step < 1) step = 1;
+        final int ow = (w + step - 1) / step;
+        final int oh = (h + step - 1) / step;
+        if (ow <= 0 || oh <= 0) return false;
+
+        try {
+            filterSamples = new byte[ow * oh * 3];
+            filterPixels = new int[ow * oh];
+            filterBitmaps[0] = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
+            filterBitmaps[1] = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Önizleme karesi için bellek ayrılamadı", e);
+            filterSamples = null;
+            filterPixels = null;
+            filterSampleW = ow;
+            filterSampleH = oh;
+            filterStep = step;
+            filterPreviewW = w;
+            filterPreviewH = h;
+            return false;
+        }
+        filterBitmapIndex = 0;
+        filterSampleW = ow;
+        filterSampleH = oh;
+        filterStep = step;
+        filterPreviewW = w;
+        filterPreviewH = h;
+        // Önceki boyutun karesi görünmesin.
+        hidePreviewFilter();
+        return true;
     }
 
     /** NV21 karesinden her {@code step} pikselde bir Y, V, U örneği alır. */
@@ -2101,7 +1753,7 @@ public class MainActivity extends Activity {
 
         uiHandler.post(() -> {
             if (generation != filterGeneration) return;
-            if (camera == null || !previewRunning) return;
+            if (!controller.isOpen() || !controller.isPreviewRunning()) return;
             showPreviewFilter(target);
         });
     }
@@ -2144,7 +1796,7 @@ public class MainActivity extends Activity {
 
     private void shoot() {
         if (busy) return;
-        if (camera == null) {
+        if (controller == null || !controller.isOpen()) {
             setStatus(getString(R.string.status_no_camera));
             return;
         }
@@ -2158,131 +1810,83 @@ public class MainActivity extends Activity {
             return;
         }
 
-        final Camera shotCamera = camera;
-        final int shotSession = cameraSession;
-        final FilmLibrary.Entry shotRecipe = recipe;
-        final FilmLibrary lib = library;
-        final long seed = System.currentTimeMillis() * SEED_FACTOR;
-        final boolean torchShot = SettingsStore.FLASH_TORCH.equals(flashMode);
+        final int token = controller.getSessionToken();
+        pendingCapture = new PendingCapture(recipe, library,
+                System.currentTimeMillis() * SEED_FACTOR, token);
 
         busy = true;
         setStatus(getString(R.string.status_shooting));
 
         boolean started;
         try {
-            // Flaş modu çekim anında tazelenir; el feneri burada açılır ve
-            // JPEG geri çağrısında kapatılır.
-            CameraControls.setFlashMode(shotCamera,
-                    CameraControls.flashParameterFor(flashMode));
-            started = beginCapture(shotCamera, shotSession, shotRecipe, lib, seed, torchShot);
+            started = controller.capture();
         } catch (Exception e) {
             Log.e(TAG, "Çekim başlatılamadı", e);
             started = false;
         }
 
-        if (!started && camera == shotCamera && cameraSession == shotSession) {
+        if (!started && controller.getSessionToken() == token) {
             // Tüm denemeler başarısız: UI'yı kilitleme, anlaşılır bir durum göster.
             busy = false;
+            pendingCapture = null;
             setStatus(getString(R.string.shoot_error, getString(R.string.status_no_frame)));
             restartPreview();
         }
     }
 
-    /**
-     * Önizleme çalışırken takePicture çağırır. Önizleme durmuşsa önce
-     * startPreview dener; takePicture RuntimeException atarsa önizlemeyi
-     * yeniden kurup en fazla bir kez daha dener.
-     *
-     * @return takePicture çağrısı başarıyla yapıldıysa true
-     */
-    private boolean beginCapture(Camera shotCamera, int shotSession,
-                                 FilmLibrary.Entry shotRecipe, FilmLibrary lib, long seed,
-                                 boolean torchShot) {
-        for (int attempt = 0; attempt < 2; attempt++) {
-            if (camera != shotCamera || cameraSession != shotSession) return false;
+    /** JPEG geldiğinde vizörü geri getirip kaydı başlatır. */
+    private void handleJpegCaptured(byte[] data, int token) {
+        final PendingCapture shot = pendingCapture;
+        if (shot == null || shot.sessionToken != token) return;
 
-            if (!previewRunning && !startPreviewSafely()) {
-                // Yüzey geçici olarak hazırsız olabilir; bir kez yeniden dene.
-                if (attempt == 0 && recoverPreviewForRetry(shotCamera, shotSession)) {
-                    continue;
-                }
-                return false;
-            }
+        runOnUiThread(() -> {
+            if (controller != null && controller.getSessionToken() == token) restartPreview();
+        });
 
-            try {
-                shotCamera.takePicture(null, null,
-                        createPictureCallback(shotCamera, shotSession, shotRecipe, lib, seed,
-                                torchShot));
-                // takePicture önizlemeyi durdurur; geri çağrı yeniden başlatacak.
-                previewRunning = false;
-                return true;
-            } catch (RuntimeException e) {
-                Log.w(TAG, "takePicture başarısız (deneme " + (attempt + 1) + ")", e);
-                previewRunning = false;
-                if (attempt == 0) {
-                    if (!recoverPreviewForRetry(shotCamera, shotSession)) return false;
-                }
-            }
+        try {
+            ShotProcessor.process(getApplicationContext(), data, shot.recipe, shot.library,
+                    shot.seed,
+                    (ok, message) -> runOnUiThread(() -> {
+                        // Kamera oturumu değiştiyse eski kaydın sonucu
+                        // yeni çekimin durumunu ezmesin.
+                        if (controller == null || controller.getSessionToken() != token) return;
+                        busy = false;
+                        pendingCapture = null;
+                        String text = message;
+                        if (text == null || text.trim().isEmpty()) {
+                            text = getString(ok
+                                    ? R.string.saved_default
+                                    : R.string.save_failed_default);
+                        }
+                        setStatus(text);
+                        Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show();
+                        restartPreview();
+                    }));
+        } catch (Exception e) {
+            Log.e(TAG, "Fotoğraf işlenemedi", e);
+            runOnUiThread(() -> {
+                // Oturum değiştiyse releaseCamera zaten busy=false yaptı;
+                // yeni oturumun bayrağını ezme.
+                if (controller == null || controller.getSessionToken() != token) return;
+                busy = false;
+                pendingCapture = null;
+                setStatus(getString(R.string.save_failed_default));
+                restartPreview();
+            });
         }
-        return false;
     }
 
-    private Camera.PictureCallback createPictureCallback(final Camera shotCamera,
-            final int shotSession, final FilmLibrary.Entry shotRecipe,
-            final FilmLibrary lib, final long seed, final boolean torchShot) {
-        return (data, cam) -> {
-            try {
-                if (data == null) {
-                    runOnUiThread(() -> {
-                        if (camera != shotCamera || cameraSession != shotSession) return;
-                        busy = false;
-                        setStatus(getString(R.string.status_no_frame));
-                        restartPreview();
-                    });
-                    return;
-                }
-
-                // Vizörü hemen geri getir; kayıt arka planda sürsün.
-                runOnUiThread(() -> {
-                    if (camera == shotCamera && cameraSession == shotSession) restartPreview();
-                });
-
-                try {
-                    ShotProcessor.process(getApplicationContext(), data, shotRecipe, lib, seed,
-                            (ok, message) -> runOnUiThread(() -> {
-                                // Kamera oturumu değiştiyse eski kaydın sonucu
-                                // yeni çekimin durumunu ezmesin.
-                                if (camera != shotCamera || cameraSession != shotSession) return;
-                                busy = false;
-                                String text = message;
-                                if (text == null || text.trim().isEmpty()) {
-                                    text = getString(ok
-                                            ? R.string.saved_default
-                                            : R.string.save_failed_default);
-                                }
-                                setStatus(text);
-                                Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show();
-                                restartPreview();
-                            }));
-                } catch (Exception e) {
-                    Log.e(TAG, "Fotoğraf işlenemedi", e);
-                    runOnUiThread(() -> {
-                        // Oturum değiştiyse releaseCamera zaten busy=false yaptı;
-                        // yeni oturumun bayrağını ezme.
-                        if (camera != shotCamera || cameraSession != shotSession) return;
-                        busy = false;
-                        setStatus(getString(R.string.save_failed_default));
-                        restartPreview();
-                    });
-                }
-            } finally {
-                // El feneri çekimden sonra her koşulda söndürülür; vizör
-                // yeniden başlarken restoreTorchIfSelected tekrar açar.
-                if (torchShot && camera == shotCamera && cameraSession == shotSession) {
-                    turnOffTorch(shotCamera);
-                }
-            }
-        };
+    /** JPEG baytı gelmediğinde UI'yı kilitlemeden durum gösterir. */
+    private void handleCaptureFailed(int token) {
+        runOnUiThread(() -> {
+            if (controller == null || controller.getSessionToken() != token) return;
+            PendingCapture shot = pendingCapture;
+            if (shot == null || shot.sessionToken != token) return;
+            busy = false;
+            pendingCapture = null;
+            setStatus(getString(R.string.status_no_frame));
+            restartPreview();
+        });
     }
 
     // ------------------------------------------------------------------
