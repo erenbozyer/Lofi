@@ -412,10 +412,8 @@ final class LegacyCameraController implements CameraController {
         if (cam == null) return;
         try {
             Camera.Parameters params = cam.getParameters();
-            if (params.getRotation() != orientationDegrees) {
-                params.setRotation(orientationDegrees);
-                cam.setParameters(params);
-            }
+            params.setRotation(orientationDegrees);
+            cam.setParameters(params);
         } catch (RuntimeException e) {
             Log.w(TAG, "JPEG yönü ayarlanamadı", e);
         }
