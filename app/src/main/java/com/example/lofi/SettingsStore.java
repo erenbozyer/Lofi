@@ -21,6 +21,7 @@ final class SettingsStore {
     static final int DEFAULT_JPEG_QUALITY = 95;
     static final boolean DEFAULT_GRID_ENABLED = false;
     static final boolean DEFAULT_SHUTTER_SOUND_ENABLED = true;
+    static final int DEFAULT_ORIENTATION_DEGREES = 90;
 
     /** Flaş ayarları; kameraya uygulanırken {@code Camera.Parameters} sabitine eşlenir. */
     static final String FLASH_AUTO = "auto";
@@ -36,11 +37,13 @@ final class SettingsStore {
     private static final String KEY_GRID_ENABLED = "grid_enabled";
     private static final String KEY_SHUTTER_SOUND_ENABLED = "shutter_sound_enabled";
     private static final String KEY_FLASH_MODE = "flash_mode";
+    private static final String KEY_ORIENTATION_DEGREES = "orientation_degrees";
 
     private static final String[] ASPECT_RATIOS = { "4:3", "16:9", "1:1", "3:2" };
     private static final int[] TIMERS = { 0, 3, 10 };
     private static final int[] JPEG_QUALITIES = { 85, 95 };
     private static final String[] FLASH_MODES = { FLASH_AUTO, FLASH_ON, FLASH_OFF, FLASH_TORCH };
+    private static final int[] ORIENTATION_DEGREES = { 0, 90, 180, 270 };
 
     private final SharedPreferences prefs;
 
@@ -185,6 +188,32 @@ final class SettingsStore {
     void setFlashMode(String mode) {
         prefs.edit().putString(KEY_FLASH_MODE,
                 contains(FLASH_MODES, mode) ? mode : DEFAULT_FLASH_MODE).apply();
+    }
+
+    // ------------------------------------------------------------------
+    // Yön
+    // ------------------------------------------------------------------
+
+    /** 0, 90, 180 veya 270 derece; bozuk değer varsayılan 90'a döner. */
+    int getOrientationDegrees() {
+        int value;
+        try {
+            value = prefs.getInt(KEY_ORIENTATION_DEGREES, DEFAULT_ORIENTATION_DEGREES);
+        } catch (ClassCastException e) {
+            return DEFAULT_ORIENTATION_DEGREES;
+        }
+        return normalizeOrientationDegrees(value);
+    }
+
+    void setOrientationDegrees(int degrees) {
+        prefs.edit().putInt(KEY_ORIENTATION_DEGREES,
+                normalizeOrientationDegrees(degrees)).apply();
+    }
+
+    /** Geçerli olmayan yönü varsayılan 90'a indirger. */
+    static int normalizeOrientationDegrees(int degrees) {
+        return contains(ORIENTATION_DEGREES, degrees)
+                ? degrees : DEFAULT_ORIENTATION_DEGREES;
     }
 
     private static boolean contains(int[] values, int target) {

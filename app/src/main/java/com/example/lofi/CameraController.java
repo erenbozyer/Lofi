@@ -16,8 +16,27 @@ import java.util.List;
  * <p>Oturum belirteci ({@link #getSessionToken()}) her başarılı açılışta ve
  * her bırakmada artar. Çekim anında alınan belirteç, eski oturumdan gelen
  * geri çağrıları yeni oturumunkilerden ayırır.</p>
+ *
+ * <p>Görüntü yönü otomatik hesaplanmaz; kullanıcı {@link Config} veya
+ * {@link #setOrientationDegrees(int)} ile 0/90/180/270 değerlerinden birini
+ * manuel seçer. Aynı değer vizöre ({@code setDisplayOrientation}) ve JPEG'e
+ * ({@code Camera.Parameters.setRotation}) uygulanır.</p>
  */
 interface CameraController {
+
+    /** Varsayılan manuel görüntü yönü; {@code SettingsStore} varsayılanıyla aynı. */
+    int DEFAULT_ORIENTATION_DEGREES = 90;
+
+    /** Manuel yön yalnızca 0/90/180/270 olabilir. */
+    static boolean isValidOrientationDegrees(int degrees) {
+        return degrees == 0 || degrees == 90 || degrees == 180 || degrees == 270;
+    }
+
+    /** Geçersiz yönü varsayılan {@link #DEFAULT_ORIENTATION_DEGREES}'a indirger. */
+    static int normalizeOrientationDegrees(int degrees) {
+        return isValidOrientationDegrees(degrees)
+                ? degrees : DEFAULT_ORIENTATION_DEGREES;
+    }
 
     /** Boyut veya en-boy oranı tanımlayıcısı (piksel ya da oran paydası). */
     final class SizeWH {
@@ -115,7 +134,10 @@ interface CameraController {
      *
      * <p>{@code lensId} -1 ise arka kamera açılır (yoksa ilk kamera).
      * {@code ratioWidth}/{@code ratioHeight} istenen fotoğraf oranıdır;
-     * geçersiz değer 4:3'e düşer.</p>
+     * geçersiz değer 4:3'e düşer. {@link #orientationDegrees} kullanıcının
+     * manuel görüntü yönüdür (0/90/180/270); kurucuda geçersiz değer
+     * {@link #DEFAULT_ORIENTATION_DEGREES}'a iner, alan sonradan doğrudan
+     * yazılırsa denetleyici {@link #configure(Config)} sırasında normalize eder.</p>
      */
     final class Config {
         final int lensId;
@@ -124,15 +146,27 @@ interface CameraController {
         final int jpegQuality;
         final FlashMode flashMode;
         final boolean shutterSoundEnabled;
+        /** Manuel görüntü yönü (0/90/180/270); otomatik hesaplanmaz. */
+        public int orientationDegrees =
+                CameraController.DEFAULT_ORIENTATION_DEGREES;
 
         Config(int lensId, int ratioWidth, int ratioHeight, int jpegQuality,
                FlashMode flashMode, boolean shutterSoundEnabled) {
+            this(lensId, ratioWidth, ratioHeight, jpegQuality, flashMode,
+                    shutterSoundEnabled, CameraController.DEFAULT_ORIENTATION_DEGREES);
+        }
+
+        Config(int lensId, int ratioWidth, int ratioHeight, int jpegQuality,
+               FlashMode flashMode, boolean shutterSoundEnabled,
+               int orientationDegrees) {
             this.lensId = lensId;
             this.ratioWidth = ratioWidth > 0 ? ratioWidth : 4;
             this.ratioHeight = ratioHeight > 0 ? ratioHeight : 3;
             this.jpegQuality = jpegQuality;
             this.flashMode = flashMode != null ? flashMode : FlashMode.AUTO;
             this.shutterSoundEnabled = shutterSoundEnabled;
+            this.orientationDegrees =
+                    CameraController.normalizeOrientationDegrees(orientationDegrees);
         }
     }
 
@@ -304,9 +338,27 @@ interface CameraController {
     /** Vizör çalışıyor mu? */
     boolean isPreviewRunning();
 
+    /** Manuel görüntü yönü (derece: 0/90/180/270); açılış öncesi varsayılan döner. */
+    int getOrientationDegrees();
+
+    /**
+     * Manuel görüntü yönünü uygular.
+     *
+     * <p>Geçerli değerler yalnızca 0/90/180/270'dir; başkası {@code false}
+     * döner ve hiçbir şey değişmez. Kamera kapalıyken değer saklanır ve
+     * açılışta uygulanır. Kamera açıkken vizör güvenle durdurulur, yön ve
+     * boyutlar yeniden kurulur, vizör çalışıyorsa yeniden başlatılır;
+     * oturum belirteci değişmez. Aktif çekim varken vizör durdurulmaz:
+     * değer saklanır ve bir sonraki vizör başlangıcında/çekimde uygulanır.</p>
+     *
+     * @return değer geçerliyse (ve saklandı/uygulandıysa) true
+     */
+    boolean setOrientationDegrees(int degrees);
+
     /**
      * Vizöre uygulanan görüntü yönü (derece: 0/90/180/270).
-     * Henüz hesaplanmadıysa 0 döner.
+     * Otomatik hesap kaldırıldığı için {@link #getOrientationDegrees()}
+     * ile aynı manuel değeri döner; uyumluluk için korunur.
      */
     int getDisplayOrientation();
 }

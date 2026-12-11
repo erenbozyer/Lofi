@@ -199,6 +199,8 @@ public class MainActivity extends Activity {
     private boolean shutterSoundEnabled = true;
     /** {@link SettingsStore} flaş anahtarı: auto / on / off / torch. */
     private String flashMode = SettingsStore.DEFAULT_FLASH_MODE;
+    /** Kullanıcının seçtiği görüntü yönü (derece: 0/90/180/270); otomatik hesaplanmaz. */
+    private int orientationDegrees = SettingsStore.DEFAULT_ORIENTATION_DEGREES;
 
     /** Kamera ayarlarının kalıcı deposu; menü seçimleri buraya yazılır. */
     private SettingsStore settings;
@@ -255,7 +257,7 @@ public class MainActivity extends Activity {
 
         // Vizörün üstünde, yalnızca işlenmiş kare hazırken görünen film katmanı.
         previewFilterView = new ImageView(this);
-        previewFilterView.setScaleType(ImageView.ScaleType.FIT_XY);
+        previewFilterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
         previewFilterView.setContentDescription(getString(R.string.preview_filter_description));
         previewFilterView.setVisibility(View.GONE);
         previewHolder.addView(previewFilterView, new FrameLayout.LayoutParams(MP, MP));
@@ -301,6 +303,7 @@ public class MainActivity extends Activity {
         gridEnabled = settings.isGridEnabled();
         shutterSoundEnabled = settings.isShutterSoundEnabled();
         flashMode = settings.getFlashMode();
+        orientationDegrees = settings.getOrientationDegrees();
     }
 
     private static String aspectRatioKey(CameraControls.Ratio ratio) {
@@ -909,7 +912,8 @@ public class MainActivity extends Activity {
         int ratioW = aspectRatio != null ? aspectRatio.width : CameraControls.RATIO_4_3.width;
         int ratioH = aspectRatio != null ? aspectRatio.height : CameraControls.RATIO_4_3.height;
         return new CameraController.Config(cameraId, ratioW, ratioH, jpegQuality,
-                CameraController.FlashMode.fromSetting(flashMode), shutterSoundEnabled);
+                CameraController.FlashMode.fromSetting(flashMode), shutterSoundEnabled,
+                SettingsStore.normalizeOrientationDegrees(orientationDegrees));
     }
 
     /** Açılış sonrası boyutları/zoom'u senkronlar ve deklanşörü hazırlar. */
@@ -932,6 +936,19 @@ public class MainActivity extends Activity {
         if (controller.isOpen() && !applied) {
             setStatus(getString(R.string.camera_flash_failed));
         }
+        fillCameraMenu();
+    }
+
+    /** Yönü kaydeder, denetleyiciye uygular ve vizörü yeniden ölçer. Çekim sürerken değişmez. */
+    private void selectOrientationDegrees(int degrees) {
+        if (busy || countdownActive) return;
+        int normalized = SettingsStore.normalizeOrientationDegrees(degrees);
+        orientationDegrees = normalized;
+        settings.setOrientationDegrees(normalized);
+        detachPreviewFilter();
+        if (controller != null) controller.setOrientationDegrees(normalized);
+        updatePreviewLayout();
+        if (controller != null && controller.isOpen()) restartPreview();
         fillCameraMenu();
     }
 
@@ -982,9 +999,17 @@ public class MainActivity extends Activity {
         int screenWidth = Math.max(1, metrics.widthPixels);
         int screenHeight = Math.max(1, metrics.heightPixels);
 
-        boolean orientationKnown = controller != null && controller.isOpen();
-        int displayOrientation = orientationKnown ? controller.getDisplayOrientation() : 90;
-        boolean rotated = displayOrientation == 90 || displayOrientation == 270;
+        // Yön otomatik hesaplanmaz; kullanıcının seçtiği değer kullanılır.
+        // 90/270: oran takas edilir (dik çerçeve, h/w = uzun/kısa).
+        // 0/180: oran olduğu gibi kullanılır (yatay çerçeve, h/w tersine döner).
+        int manualOrientation =
+                SettingsStore.normalizeOrientationDegrees(orientationDegrees);
+        boolean rotated = manualOrientation == 90 || manualOrientation == 270;
+        if (previewFilterView != null) {
+            previewFilterView.setScaleType(rotated
+                    ? ImageView.ScaleType.CENTER_CROP
+                    : ImageView.ScaleType.FIT_CENTER);
+        }
 
         double frameRatio = aspectRatio != null ? aspectRatio.value : 4.0 / 3.0;
         CameraController.SizeWH picture = controller != null ? controller.getPictureSize() : null;
@@ -992,8 +1017,7 @@ public class MainActivity extends Activity {
             double actual = CameraController.SizeWH.aspectOf(picture.width, picture.height);
             if (actual > 0) frameRatio = actual;
         }
-        // 0/180° sensörlerde görüntü doğal yatay kalır; çerçeveyi ona uyarla.
-        if (orientationKnown && !rotated && frameRatio > 0) frameRatio = 1.0 / frameRatio;
+        if (!rotated && frameRatio > 0) frameRatio = 1.0 / frameRatio;
 
         int frameWidth = screenWidth;
         int frameHeight = (int) Math.round(screenWidth * frameRatio);
@@ -1007,7 +1031,7 @@ public class MainActivity extends Activity {
                 ? CameraController.SizeWH.aspectOf(previewSize.width, previewSize.height)
                 : frameRatio;
         if (previewRatio <= 0) previewRatio = frameRatio;
-        if (orientationKnown && !rotated && previewSize != null && previewRatio > 0) {
+        if (!rotated && previewSize != null && previewRatio > 0) {
             previewRatio = 1.0 / previewRatio;
         }
 
@@ -1146,6 +1170,8 @@ public class MainActivity extends Activity {
                 buildLensChips(), true);
         addMenuSection(cameraMenuContent, R.string.camera_section_ratio,
                 buildRatioChips(), false);
+        addMenuSection(cameraMenuContent, R.string.camera_section_orientation,
+                buildOrientationChips(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_flash,
                 buildFlashChips(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_timer,
@@ -1220,6 +1246,20 @@ public class MainActivity extends Activity {
             }
         }
         return false;
+    }
+
+    private View buildOrientationChips() {
+        int[] values = { 0, 90, 180, 270 };
+        int[] labels = { R.string.camera_orientation_0, R.string.camera_orientation_90,
+                R.string.camera_orientation_180, R.string.camera_orientation_270 };
+        boolean enabled = !busy && !countdownActive;
+        List<TextView> chips = new ArrayList<>();
+        for (int i = 0; i < values.length; i++) {
+            final int degrees = values[i];
+            chips.add(menuChip(getString(labels[i]), orientationDegrees == degrees,
+                    enabled, () -> selectOrientationDegrees(degrees)));
+        }
+        return chipRow(chips);
     }
 
     private View buildFlashChips() {

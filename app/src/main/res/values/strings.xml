@@ -88,6 +88,11 @@
     <string name="camera_more_description">Kamera menüsü</string>
     <string name="camera_section_lens">LENS</string>
     <string name="camera_section_ratio">ORAN</string>
+    <string name="camera_section_orientation">YÖN</string>
+    <string name="camera_orientation_0">0°</string>
+    <string name="camera_orientation_90">90°</string>
+    <string name="camera_orientation_180">180°</string>
+    <string name="camera_orientation_270">270°</string>
     <string name="camera_section_flash">FLAŞ</string>
     <string name="camera_section_timer">ZAMANLAYICI</string>
     <string name="camera_section_settings">AYARLAR</string>

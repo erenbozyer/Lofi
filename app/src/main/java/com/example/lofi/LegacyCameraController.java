@@ -6,7 +6,6 @@ import android.hardware.Camera;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.SurfaceHolder;
-import android.view.WindowManager;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -18,7 +17,9 @@ import java.util.List;
  * taşınmış hâlidir: {@code Camera.open}, parametre kurulumu, NV21 tamponlu
  * önizleme geri çağrısı, {@code takePicture} (bir yeniden deneme ile),
  * flaş/torç, dijital zoom, lens ve oran seçimi, oturum belirteci ve boyut
- * senkronu. Davranış farkı yoktur; arayüz {@code Aşama 1} Camera2
+ * senkronu. Görüntü yönü otomatik hesaplanmaz; {@link Config} veya
+ * {@link #setOrientationDegrees(int)} ile gelen manuel 0/90/180/270 değeri
+ * vizöre ve JPEG'e aynen uygulanır. Arayüz {@code Aşama 1} Camera2
  * uygulamasına hazırdır.</p>
  *
  * <p>Yalnızca {@link CameraControls} yardımcıları (lens listesi, zoom,
@@ -37,9 +38,14 @@ final class LegacyCameraController implements CameraController {
     private int currentLensId = -1;
     /** startPreview() başarılıysa true; önizleme durdurulunca/bitince false. */
     private volatile boolean previewRunning;
-    /** Son hesaplanan görüntü yönü; startPreview'de yeniden uygulanır. */
-    private int displayOrientation;
-    private boolean orientationComputed;
+    /**
+     * Manuel görüntü yönü (0/90/180/270); açılışta {@code Config}'ten,
+     * çalışma anında {@link #setOrientationDegrees(int)}'ten gelir.
+     * Her vizör başlangıcında ve çekimde yeniden uygulanır.
+     */
+    private int orientationDegrees = CameraController.DEFAULT_ORIENTATION_DEGREES;
+    /** takePicture başarıyla başladıysa true; JPEG geri çağrısında temizlenir. */
+    private volatile boolean captureInFlight;
     /** Her kamera açılışında ve bırakmada artar. */
     private int cameraSession;
 
@@ -89,6 +95,7 @@ final class LegacyCameraController implements CameraController {
         // ait görünmesin.
         cameraSession++;
         previewRunning = false;
+        captureInFlight = false;
         Camera cam = camera;
         camera = null;
         currentPreviewSize = null;
@@ -122,6 +129,8 @@ final class LegacyCameraController implements CameraController {
         jpegQuality = config.jpegQuality;
         flashMode = config.flashMode;
         shutterSoundEnabled = config.shutterSoundEnabled;
+        orientationDegrees =
+                CameraController.normalizeOrientationDegrees(config.orientationDegrees);
     }
 
     private boolean openInternal() {
@@ -155,6 +164,7 @@ final class LegacyCameraController implements CameraController {
     private void releaseBrokenCamera() {
         cameraSession++;
         previewRunning = false;
+        captureInFlight = false;
         Camera broken = camera;
         camera = null;
         if (broken != null) {
@@ -173,7 +183,8 @@ final class LegacyCameraController implements CameraController {
      * dener; hiçbiri olmazsa kamera varsayılanlarıyla devam eder.
      */
     private void configureCamera(Camera cam) {
-        int orientation = computeDisplayOrientation();
+        // Yön otomatik hesaplanmaz; manuel değer vizöre ve JPEG'e aynen gider.
+        int orientation = orientationDegrees;
         try {
             cam.setDisplayOrientation(orientation);
         } catch (RuntimeException e) {
@@ -199,13 +210,21 @@ final class LegacyCameraController implements CameraController {
         List<SizeWH> previewWH = toSizeWHList(previewSizes);
         CameraControls.Ratio ratio = currentRatio();
 
-        SizeWH picture = SizeChooser.pictureSizeFor(pictureWH, ratio.value);
+        // Boyutlar yönle tutarlı seçilir (90/270'de takaslı görüntü oranı);
+        // HAL'a listedeki boyutun kendisi verilir, takaslı hâli verilmez.
+        SizeWH picture = SizeChooser.pictureSizeFor(pictureWH, ratio.value, orientation);
         if (picture == null) picture = SizeChooser.choosePictureSize(pictureWH);
-        SizeWH previewSize = SizeChooser.choosePreviewSize(previewWH, targetPreviewRatio(ratio));
+        SizeWH previewSize = SizeChooser.previewSizeFor(previewWH, ratio.value, orientation);
+        if (previewSize == null) {
+            previewSize = SizeChooser.choosePreviewSize(
+                    previewWH, targetPreviewRatio(ratio), orientation);
+        }
 
         if (tryApplyParameters(cam, base, picture, previewSize, orientation)) return;
 
         // İlk kombinasyon reddedildi: desteklenen her fotoğraf boyutunu dene.
+        // Vizör boyutu her denemede korunur; aksi hâlde cihazın küçük
+        // varsayılan önizleme boyutu kalır ve görüntü piksellenir.
         if (pictureWH != null) {
             for (SizeWH size : pictureWH) {
                 if (size == null) continue;
@@ -220,25 +239,46 @@ final class LegacyCameraController implements CameraController {
                 } catch (RuntimeException e) {
                     continue;
                 }
-                // Önizleme boyutunu değiştirmeyerek çakışan kombinasyonlardan kaçın.
+                if (tryApplyParameters(cam, candidate, size, previewSize, orientation)) return;
+            }
+            // Seçili vizör boyutuyla hiçbir fotoğraf boyutu kabul edilmediyse
+            // vizör boyutunu değiştirmeden (cihaz varsayılanıyla) yeniden dene.
+            for (SizeWH size : pictureWH) {
+                if (size == null) continue;
+                if (size.pixels() > 12000000L) continue;
+                Camera.Parameters candidate;
+                try {
+                    candidate = cam.getParameters();
+                } catch (RuntimeException e) {
+                    continue;
+                }
                 if (tryApplyParameters(cam, candidate, size, null, orientation)) return;
             }
         }
 
-        // Son çare: kamera varsayılan parametreleriyle devam et.
-        try {
-            Camera.Parameters fallback = cam.getParameters();
+        // Son çare: önce seçili vizör boyutuyla, sonra kamera
+        // varsayılanlarıyla devam et; yön her durumda uygulanır.
+        SizeWH[] fallbackPreviews = { previewSize, null };
+        for (SizeWH fallbackPreview : fallbackPreviews) {
             try {
-                fallback.setPreviewFormat(ImageFormat.NV21);
+                Camera.Parameters fallback = cam.getParameters();
+                if (fallbackPreview != null) {
+                    fallback.setPreviewSize(
+                            fallbackPreview.width, fallbackPreview.height);
+                }
+                try {
+                    fallback.setPreviewFormat(ImageFormat.NV21);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Önizleme formatı ayarlanamadı", e);
+                }
+                applyFlashModeToParams(fallback);
+                fallback.setJpegQuality(jpegQuality);
+                fallback.setRotation(orientation);
+                cam.setParameters(fallback);
+                return;
             } catch (RuntimeException e) {
-                Log.w(TAG, "Önizleme formatı ayarlanamadı", e);
+                Log.w(TAG, "Kamera varsayılan parametrelerle ayarlanamadı", e);
             }
-            applyFlashModeToParams(fallback);
-            fallback.setJpegQuality(jpegQuality);
-            fallback.setRotation(orientation);
-            cam.setParameters(fallback);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Kamera varsayılan parametrelerle ayarlanamadı", e);
         }
     }
 
@@ -273,37 +313,6 @@ final class LegacyCameraController implements CameraController {
             Log.w(TAG, "Kamera parametreleri uygulanamadı", e);
             return false;
         }
-    }
-
-    private int computeDisplayOrientation() {
-        Camera.CameraInfo info = new Camera.CameraInfo();
-        try {
-            Camera.getCameraInfo(currentLensId >= 0 ? currentLensId
-                    : (selectedLensId >= 0 ? selectedLensId : 0), info);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Kamera bilgisi okunamadı", e);
-            displayOrientation = 0;
-            orientationComputed = true;
-            return 0;
-        }
-        WindowManager wm = (WindowManager)
-                context.getSystemService(Context.WINDOW_SERVICE);
-        if (wm == null || wm.getDefaultDisplay() == null) {
-            displayOrientation = 0;
-            orientationComputed = true;
-            return 0;
-        }
-        int degrees = wm.getDefaultDisplay().getRotation() * 90;
-        int result;
-        if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) {
-            result = (info.orientation + degrees) % 360;
-            result = (360 - result) % 360;
-        } else {
-            result = (info.orientation - degrees + 360) % 360;
-        }
-        displayOrientation = result;
-        orientationComputed = true;
-        return result;
     }
 
     private int findBackCamera() {
@@ -398,6 +407,20 @@ final class LegacyCameraController implements CameraController {
         }
     }
 
+    /** JPEG yönünü ({@code setRotation}) açık kameraya yazar; vizör yönü başlangıçta uygulanır. */
+    private void applyOrientationToCamera(Camera cam) {
+        if (cam == null) return;
+        try {
+            Camera.Parameters params = cam.getParameters();
+            if (params.getRotation() != orientationDegrees) {
+                params.setRotation(orientationDegrees);
+                cam.setParameters(params);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "JPEG yönü ayarlanamadı", e);
+        }
+    }
+
     @Override
     public boolean setFlash(FlashMode mode) {
         if (mode == null) return false;
@@ -470,11 +493,14 @@ final class LegacyCameraController implements CameraController {
         }
 
         double ratioValue = SizeWH.aspectOf(ratio.width, ratio.height);
-        SizeWH picture = SizeChooser.pictureSizeFor(toSizeWHList(pictureSizes), ratioValue);
+        SizeWH picture = SizeChooser.pictureSizeFor(
+                toSizeWHList(pictureSizes), ratioValue, orientationDegrees);
         if (picture == null) return false;
-        SizeWH previewSize = SizeChooser.previewSizeFor(toSizeWHList(previewSizes), ratioValue);
+        SizeWH previewSize = SizeChooser.previewSizeFor(
+                toSizeWHList(previewSizes), ratioValue, orientationDegrees);
         if (previewSize == null) {
-            previewSize = SizeChooser.choosePreviewSize(toSizeWHList(previewSizes), ratioValue);
+            previewSize = SizeChooser.choosePreviewSize(
+                    toSizeWHList(previewSizes), ratioValue, orientationDegrees);
         }
 
         if (listener != null) listener.onPreviewWillStop();
@@ -487,6 +513,7 @@ final class LegacyCameraController implements CameraController {
             }
             params.setPictureSize(picture.width, picture.height);
             params.setJpegQuality(jpegQuality);
+            params.setRotation(orientationDegrees);
             cam.setParameters(params);
         } catch (RuntimeException e) {
             Log.w(TAG, "Oran uygulanamadı", e);
@@ -651,12 +678,11 @@ final class LegacyCameraController implements CameraController {
             previewRunning = false;
             return false;
         }
-        if (orientationComputed) {
-            try {
-                cam.setDisplayOrientation(displayOrientation);
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Görüntü yönü ayarlanamadı", e);
-            }
+        // Vizör yönü her başlangıçta yeniden uygulanır (HAL sıfırlamasına karşı).
+        try {
+            cam.setDisplayOrientation(orientationDegrees);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Görüntü yönü ayarlanamadı", e);
         }
         if (!previewRunning) {
             try {
@@ -770,6 +796,8 @@ final class LegacyCameraController implements CameraController {
             // JPEG geri çağrısında kapatılır.
             CameraControls.setFlashMode(shotCamera,
                     CameraControls.flashParameterFor(flashMode.toSetting()));
+            // JPEG yönü çekim anında tazelenir (parametre sıfırlanmış olabilir).
+            if (!captureInFlight) applyOrientationToCamera(shotCamera);
             started = beginCapture(shotCamera, shotSession, torchShot, captureListener);
         } catch (Exception e) {
             Log.e(TAG, "Çekim başlatılamadı", e);
@@ -804,6 +832,7 @@ final class LegacyCameraController implements CameraController {
                                 captureListener));
                 // takePicture önizlemeyi durdurur; geri çağrı yeniden başlatacak.
                 previewRunning = false;
+                captureInFlight = true;
                 return true;
             } catch (RuntimeException e) {
                 Log.w(TAG, "takePicture başarısız (deneme " + (attempt + 1) + ")", e);
@@ -832,10 +861,13 @@ final class LegacyCameraController implements CameraController {
                     captureListener.onJpegCaptured(data, shotSession);
                 }
             } finally {
+                // Aynı oturumdaysa çekim sürüyor işaretini kaldır; eski
+                // oturumun geri çağrısı yeni çekimin işaretini ezmesin.
                 // El feneri çekimden sonra her koşulda söndürülür; vizör
                 // yeniden başlarken restoreTorchIfSelected tekrar açar.
-                if (torchShot && camera == shotCamera && cameraSession == shotSession) {
-                    turnOffTorch(shotCamera);
+                if (camera == shotCamera && cameraSession == shotSession) {
+                    captureInFlight = false;
+                    if (torchShot) turnOffTorch(shotCamera);
                 }
             }
         };
@@ -861,8 +893,37 @@ final class LegacyCameraController implements CameraController {
     }
 
     @Override
+    public int getOrientationDegrees() {
+        return orientationDegrees;
+    }
+
+    @Override
+    public boolean setOrientationDegrees(int degrees) {
+        if (!CameraController.isValidOrientationDegrees(degrees)) return false;
+        if (degrees == orientationDegrees) return true;
+        orientationDegrees = degrees;
+        Camera cam = camera;
+        if (cam == null) return true; // saklanır; açılış/kurulumda uygulanır
+        if (captureInFlight) {
+            // Aktif çekim varken vizör durdurulmaz; değer saklanır ve bir
+            // sonraki vizör başlangıcında/çekimde uygulanır. Oturum korunur.
+            return true;
+        }
+
+        boolean wasRunning = previewRunning;
+        if (listener != null) listener.onPreviewWillStop();
+        previewRunning = false;
+        try { cam.setPreviewCallbackWithBuffer(null); } catch (Exception ignored) { }
+        try { cam.stopPreview(); } catch (Exception ignored) { }
+        configureCamera(cam);
+        syncCurrentSizes();
+        if (wasRunning) startPreviewInternal();
+        return true;
+    }
+
+    @Override
     public int getDisplayOrientation() {
-        return displayOrientation;
+        return orientationDegrees;
     }
 
     private static SizeWH fromSize(Camera.Size size) {
