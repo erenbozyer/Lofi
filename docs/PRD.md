@@ -38,7 +38,7 @@ Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden k�
 
 ## 06 Out of Scope (for now)
 - EV (pozlama) manuel kontrolü. (Flaş kapsama alındı: otomatik/açık/kapalı + el feneri modu.)
-- Kalıcı ayarlar (`SharedPreferences`) ve `camera2` tabanlı çoklu kare denoise/HDR.
+- Kalıcı ayarlar (`SharedPreferences`) ve `camera2` tabanlı çoklu kare denoise/HDR. (Camera2 tek kare Aşama 1'de bayrak arkasında eklendi; varsayılan legacy.)
 - Kendi `.cube` dosyasını içe aktarma arayüzü.
 - Cihaza göre kamera yönlendirme ince ayarı.
 - Wi-Fi paylaşım sunucusu kapsama alındı; bkz. Core Features.
