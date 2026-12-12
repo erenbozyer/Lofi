@@ -82,6 +82,9 @@ public class MainActivity extends Activity {
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
 
+    /** Camera2 Aşama 1: varsayılan legacy; Camera2 yan yana hazır durur. */
+    private static final boolean USE_CAMERA2 = false;
+
     private CameraController controller;
     private int cameraId = -1;
 
@@ -229,7 +232,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        controller = new LegacyCameraController(this);
+        controller = USE_CAMERA2 ? new Camera2Controller(this) : new LegacyCameraController(this);
         settings = new SettingsStore(this);
         loadStoredSettings();
         shareServer = new ShareServer(this);
