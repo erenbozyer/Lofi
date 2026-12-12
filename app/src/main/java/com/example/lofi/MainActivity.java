@@ -82,9 +82,6 @@ public class MainActivity extends Activity {
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
 
-    /** Camera2 Aşama 1: varsayılan legacy; Camera2 yan yana hazır durur. */
-    private static final boolean USE_CAMERA2 = false;
-
     private CameraController controller;
     private int cameraId = -1;
 
@@ -232,8 +229,9 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        controller = USE_CAMERA2 ? new Camera2Controller(this) : new LegacyCameraController(this);
         settings = new SettingsStore(this);
+        controller = settings.isCamera2Enabled()
+                ? new Camera2Controller(this) : new LegacyCameraController(this);
         loadStoredSettings();
         shareServer = new ShareServer(this);
 
@@ -922,17 +920,50 @@ public class MainActivity extends Activity {
         if (!hasCameraPermission()) return;
         if (preview == null) return;
 
-        boolean opened;
+        if (!tryOpenCurrentController()) {
+            if (controller instanceof Camera2Controller
+                    && settings != null && settings.isCamera2Enabled()) {
+                fallbackToLegacyController();
+            }
+            return;
+        }
+        postOpenSync();
+    }
+
+    /** Açık denetleyiciyi açmayı dener; istisnayı durum satırına çevirir. */
+    private boolean tryOpenCurrentController() {
         try {
-            opened = controller.open(buildConfig(), preview.getHolder(), cameraListener);
+            return controller.open(buildConfig(), preview.getHolder(), cameraListener);
         } catch (Exception e) {
             Log.e(TAG, "Kamera açılamadı", e);
             updateZoomUi();
             String detail = e.getMessage() == null ? e.toString() : e.getMessage();
             setStatus(getString(R.string.status_camera_error, detail));
-            return;
+            return false;
         }
-        if (opened) postOpenSync();
+    }
+
+    /**
+     * Camera2 açılamazsa Legacy'ye geri düşer: ayarı {@code "legacy"} yapar,
+     * yeni denetleyiciyi kurar ve açmayı bir kez dener. Legacy de açılamazsa
+     * {@code tryOpenCurrentController} hata durumunu zaten göstermiştir.
+     */
+    private void fallbackToLegacyController() {
+        settings.setCameraApi(SettingsStore.CAMERA_API_LEGACY);
+        detachPreviewFilter();
+        zoomRatio = 1f;
+        try {
+            controller.release();
+        } catch (Exception e) {
+            Log.w(TAG, "Camera2 bırakılamadı", e);
+        }
+        controller = new LegacyCameraController(this);
+        if (tryOpenCurrentController()) {
+            postOpenSync();
+            setStatus(getString(R.string.camera_api_fallback));
+        } else {
+            updateZoomUi();
+        }
     }
 
     private CameraController.Config buildConfig() {
@@ -976,6 +1007,51 @@ public class MainActivity extends Activity {
         if (controller != null) controller.setOrientationDegrees(normalized);
         updatePreviewLayout();
         if (controller != null && controller.isOpen()) restartPreview();
+        fillCameraMenu();
+    }
+
+    /**
+     * Kamera API seçimini kaydeder ve anında geçiş yapar: eski denetleyici
+     * bırakılır, yeni denetleyici kurulup {@code openCamera} ile açılır.
+     * Çekim veya geri sayım sürerken reddedilir; Camera2 açılamazsa
+     * {@link #fallbackToLegacyController()} Legacy'ye dönüp ayarı günceller.
+     */
+    private void selectCameraApi(String api) {
+        String normalized = SettingsStore.normalizeCameraApi(api);
+        boolean wantCamera2 = SettingsStore.CAMERA_API_CAMERA2.equals(normalized);
+        if (settings == null || wantCamera2 == settings.isCamera2Enabled()) {
+            fillCameraMenu();
+            return;
+        }
+        if (busy || countdownActive) {
+            setStatus(getString(R.string.camera_api_busy));
+            return;
+        }
+        detachPreviewFilter();
+        setShutterReady(false);
+        if (controller != null) {
+            try {
+                controller.release();
+            } catch (Exception e) {
+                Log.w(TAG, "Eski kamera denetleyicisi bırakılamadı", e);
+            }
+        }
+        settings.setCameraApi(normalized);
+        controller = wantCamera2
+                ? new Camera2Controller(this) : new LegacyCameraController(this);
+        zoomRatio = 1f;
+        pendingCapture = null;
+        openCamera();
+        boolean attempted = hasCameraPermission() && preview != null;
+        if (settings.isCamera2Enabled() == wantCamera2
+                && !(attempted && !controller.isOpen())) {
+            // Açılış denenip başarısız olduysa hata durumu korunur; ayar
+            // yalnızca seçildiğinde (izin/yüzey yokken) seçim mesajı gösterilir.
+            setStatus(getString(wantCamera2
+                    ? R.string.camera_api_camera2_status
+                    : R.string.camera_api_legacy_status));
+        }
+        updateZoomUi();
         fillCameraMenu();
     }
 
@@ -1195,6 +1271,8 @@ public class MainActivity extends Activity {
         cameraMenuContent.removeAllViews();
         addMenuSection(cameraMenuContent, R.string.camera_section_lens,
                 buildLensChips(), true);
+        addMenuSection(cameraMenuContent, R.string.camera_section_api,
+                buildCameraApiSection(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_ratio,
                 buildRatioChips(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_orientation,
@@ -1240,6 +1318,29 @@ public class MainActivity extends Activity {
             return menuEmpty(getString(R.string.camera_lens_none));
         }
         return chipRow(chips);
+    }
+
+    private View buildCameraApiSection() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        boolean camera2 = settings != null && settings.isCamera2Enabled();
+        List<TextView> chips = new ArrayList<>();
+        chips.add(menuChip(getString(R.string.camera_api_legacy), !camera2, true,
+                () -> selectCameraApi(SettingsStore.CAMERA_API_LEGACY)));
+        chips.add(menuChip(getString(R.string.camera_api_camera2), camera2, true,
+                () -> selectCameraApi(SettingsStore.CAMERA_API_CAMERA2)));
+        box.addView(chipRow(chips), new LinearLayout.LayoutParams(MP, WC));
+
+        if (camera2) {
+            TextView hint = text(getString(R.string.camera_api_experimental), 11,
+                    c(R.color.lofi_text_muted), null);
+            LinearLayout.LayoutParams hintLp =
+                    new LinearLayout.LayoutParams(MP, WC);
+            hintLp.topMargin = dp(4);
+            box.addView(hint, hintLp);
+        }
+        return box;
     }
 
     private View buildRatioChips() {

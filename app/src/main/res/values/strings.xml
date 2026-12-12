@@ -96,6 +96,14 @@
     <string name="camera_section_flash">FLAŞ</string>
     <string name="camera_section_timer">ZAMANLAYICI</string>
     <string name="camera_section_settings">AYARLAR</string>
+    <string name="camera_section_api">KAMERA API</string>
+    <string name="camera_api_legacy">Legacy</string>
+    <string name="camera_api_camera2">Camera2</string>
+    <string name="camera_api_legacy_status">Kamera API: Legacy</string>
+    <string name="camera_api_camera2_status">Kamera API: Camera2 · deneysel</string>
+    <string name="camera_api_experimental">Camera2 deneysel</string>
+    <string name="camera_api_busy">Çekim sırasında kamera API değiştirilemez</string>
+    <string name="camera_api_fallback">Camera2 açılamadı · Legacy kullanıma dönüldü</string>
     <string name="camera_lens_main">Ana</string>
     <string name="camera_lens_front">Ön</string>
     <string name="camera_lens_extra">Yardımcı %1$d</string>

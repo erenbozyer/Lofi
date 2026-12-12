@@ -30,6 +30,11 @@ final class SettingsStore {
     static final String FLASH_TORCH = "torch";
     static final String DEFAULT_FLASH_MODE = FLASH_AUTO;
 
+    /** Kamera API ayarları; varsayılan legacy, Camera2 kullanıcı seçimidir. */
+    static final String CAMERA_API_LEGACY = "legacy";
+    static final String CAMERA_API_CAMERA2 = "camera2";
+    static final String DEFAULT_CAMERA_API = CAMERA_API_LEGACY;
+
     private static final String KEY_LENS_ID = "lens_id";
     private static final String KEY_ASPECT_RATIO = "aspect_ratio";
     private static final String KEY_TIMER_SECONDS = "timer_seconds";
@@ -38,11 +43,13 @@ final class SettingsStore {
     private static final String KEY_SHUTTER_SOUND_ENABLED = "shutter_sound_enabled";
     private static final String KEY_FLASH_MODE = "flash_mode";
     private static final String KEY_ORIENTATION_DEGREES = "orientation_degrees";
+    private static final String KEY_CAMERA_API = "camera_api";
 
     private static final String[] ASPECT_RATIOS = { "4:3", "16:9", "1:1", "3:2" };
     private static final int[] TIMERS = { 0, 3, 10 };
     private static final int[] JPEG_QUALITIES = { 85, 95 };
     private static final String[] FLASH_MODES = { FLASH_AUTO, FLASH_ON, FLASH_OFF, FLASH_TORCH };
+    private static final String[] CAMERA_APIS = { CAMERA_API_LEGACY, CAMERA_API_CAMERA2 };
     private static final int[] ORIENTATION_DEGREES = { 0, 90, 180, 270 };
 
     private final SharedPreferences prefs;
@@ -188,6 +195,38 @@ final class SettingsStore {
     void setFlashMode(String mode) {
         prefs.edit().putString(KEY_FLASH_MODE,
                 contains(FLASH_MODES, mode) ? mode : DEFAULT_FLASH_MODE).apply();
+    }
+
+    // ------------------------------------------------------------------
+    // Kamera API
+    // ------------------------------------------------------------------
+
+    /**
+     * {@code "legacy"} veya {@code "camera2"}. Varsayılan legacy'dir;
+     * bozuk değer legacy'ye döner.
+     */
+    String getCameraApi() {
+        String value;
+        try {
+            value = prefs.getString(KEY_CAMERA_API, DEFAULT_CAMERA_API);
+        } catch (ClassCastException e) {
+            return DEFAULT_CAMERA_API;
+        }
+        return normalizeCameraApi(value);
+    }
+
+    void setCameraApi(String api) {
+        prefs.edit().putString(KEY_CAMERA_API, normalizeCameraApi(api)).apply();
+    }
+
+    /** Camera2 seçiliyse true; bozuk değerde legacy olduğu için false. */
+    boolean isCamera2Enabled() {
+        return CAMERA_API_CAMERA2.equals(getCameraApi());
+    }
+
+    /** Tanınmayan kamera API değerini varsayılan legacy'ye indirger. */
+    static String normalizeCameraApi(String api) {
+        return contains(CAMERA_APIS, api) ? api : DEFAULT_CAMERA_API;
     }
 
     // ------------------------------------------------------------------
