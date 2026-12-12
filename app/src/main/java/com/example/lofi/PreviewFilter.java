@@ -12,8 +12,9 @@ import com.example.lofi.engine.WhiteBalance;
  * otomatik beyaz denge, ton LUT'u, sıcaklık/tint, doygunluk/vibrance, renk
  * ayrımı, hue, 3B LUT, fade, gölge/vurgu tonu ve vignette aşamalarını
  * uygulamak. Sıra {@link com.example.lofi.engine.FilmEngine} ile aynıdır
- * (WB → ton → efekt); gerçek zamanlı kaldığı için gren, halation, bloom,
- * keskinlik ve denoise atlanır.</p>
+ * (WB → ton → efekt); gerçek zamanlı kaldığı için gren, halation, bloom
+ * ve denoise atlanır. Örnek çözünürlükte (≤720) hafif bir luma unsharp
+ * uygulanır; tam çözünürlükte ek geçiş yoktur.</p>
  *
  * <p>Tüm ağır işler {@link #prepare(FilmLibrary.Entry, FilmLibrary)} ve
  * {@link #apply(byte[], int, int, int[])} içinde yapılır; bu metotlar
@@ -32,6 +33,11 @@ final class PreviewFilter {
     /** Kare kare WB kazanç titremesini önleyen karışım (önceki %70, yeni %30). */
     private static final float WB_SMOOTH_PREV = 0.7f;
     private static final float WB_SMOOTH_NEW = 0.3f;
+
+    /** Hafif unsharp gücü: detay farkının yüzde kaçı geri eklenir. */
+    private static final int UNSHARP_PERCENT = 35;
+    /** Halo/gürültüyü sınırlayan en büyük luma detayı (0..255 ölçeğinde). */
+    private static final int UNSHARP_MAX_DETAIL = 48;
 
     // --- NV21 -> RGB tabloları (sınıf yüklenirken bir kez) ---
     /** Sınırlı aralık luma: (Y-16)/219. */
@@ -110,6 +116,9 @@ final class PreviewFilter {
     /** Yumuşatılmış WB kazançları; ilk karede doğrudan ölçülen değerle tohumlanır. */
     private final float[] wbGains = new float[]{1f, 1f, 1f};
     private boolean wbPrimed;
+
+    /** Unsharp için luma karalama tamponu; yalnızca önizleme iş parçacığından dokunulur. */
+    private int[] lumaScratch;
 
     /**
      * Seçili kaydı önizleme için hazırlar. LUT kayıtlarında .cube bir kez
@@ -288,6 +297,9 @@ final class PreviewFilter {
 
         // 3) Ton/renk zinciri (FilmEngine sırasıyla).
         shade(w, h, out);
+
+        // 4) Hafif luma unsharp: indirgenmiş örneğin yumuşaklığını azaltır.
+        sharpen(w, h, plane, out);
     }
 
     /** NV21 düzlemlerini sınırlı aralık Rec.601 ile ARGB'ye çevirir. */
@@ -329,6 +341,65 @@ final class PreviewFilter {
             wbPrimed = true;
         }
         WhiteBalance.apply(px, 0, plane, wbGains);
+    }
+
+    /**
+     * Örnek çözünürlükte hafif luma unsharp uygular.
+     *
+     * <p>Detay; merkez luma ile artı komşulukların bulanık ortalaması
+     * arasındaki farktır. Fark {@link #UNSHARP_MAX_DETAIL} ile kırpılır ve
+     * aynı düzeltme üç kanala da eklenir; böylece güçlü kenarlarda halo ve
+     * renk saçaklanması sınırlanır. Yalnızca örnek tamponunda çalışır,
+     * tam çözünürlüğe dokunmaz.</p>
+     */
+    private void sharpen(int w, int h, int plane, int[] out) {
+        if (w < 3 || h < 3) return;
+
+        final int[] luma;
+        try {
+            if (lumaScratch == null || lumaScratch.length < plane) {
+                lumaScratch = new int[plane];
+            }
+            luma = lumaScratch;
+        } catch (RuntimeException e) {
+            return;
+        }
+
+        for (int i = 0; i < plane; i++) {
+            final int p = out[i];
+            luma[i] = ((((p >> 16) & 255) * 77) + (((p >> 8) & 255) * 150)
+                    + ((p & 255) * 29)) >> 8;
+        }
+
+        for (int y = 1; y < h - 1; y++) {
+            final int base = y * w;
+            final int up = base - w;
+            final int down = base + w;
+            for (int x = 1; x < w - 1; x++) {
+                final int i = base + x;
+                final int c = luma[i];
+                final int blur = (c * 2 + luma[i - 1] + luma[i + 1]
+                        + luma[up + x] + luma[down + x]) / 6;
+                int detail = c - blur;
+                if (detail > UNSHARP_MAX_DETAIL) {
+                    detail = UNSHARP_MAX_DETAIL;
+                } else if (detail < -UNSHARP_MAX_DETAIL) {
+                    detail = -UNSHARP_MAX_DETAIL;
+                }
+                final int delta = detail * UNSHARP_PERCENT / 100;
+                if (delta == 0) continue;
+
+                final int p = out[i];
+                final int r = clamp255(((p >> 16) & 255) + delta);
+                final int g = clamp255(((p >> 8) & 255) + delta);
+                final int b = clamp255((p & 255) + delta);
+                out[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    private static int clamp255(int v) {
+        return v < 0 ? 0 : (v > 255 ? 255 : v);
     }
 
     /** Beyaz dengesi uygulanmış ARGB'ye ton, renk ve vignette zincirini uygular. */

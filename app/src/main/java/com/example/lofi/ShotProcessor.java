@@ -155,9 +155,13 @@ public final class ShotProcessor {
             }
 
             // 3) ORİJİNAL: temizlenmiş kareyi yüksek kaliteyle yaz ve galeriye yayınla.
-            //    Bitmap çözülemezse eski davranış korunur: ham baytlar kopyalanır.
+            //    Bitmap çözülemezse eski davranış korunur: ham baytlar kopyalanır
+            //    (ham kopya kaynağın EXIF'ini zaten taşır).
             if (bitmap != null) {
                 writeBitmapJpeg(origFile, bitmap, origJpegQuality(bitmap));
+                // Yeniden kodlama EXIF'i düşürür; yayınlanmadan önce kaynak
+                // baytlardan geri kopyala. Başarısızsa sessizce devam edilir.
+                ExifWriter.copyFrom(jpeg, origFile);
             } else {
                 writeBytes(origFile, jpeg);
             }
@@ -203,6 +207,9 @@ public final class ShotProcessor {
                     throw new IllegalStateException("JPEG sıkıştırılamadı");
                 }
             }
+
+            // Efektli kare de aynı kaynak EXIF'ini taşısın (yayın öncesi, sessiz).
+            ExifWriter.copyFrom(jpeg, effectFile);
 
             Uri effUri = GalleryPublisher.publish(ctx, effectFile,
                     "LOFI_" + now + "_" + suffix + ".jpg");

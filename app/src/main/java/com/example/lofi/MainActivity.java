@@ -2,6 +2,7 @@ package com.example.lofi;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -69,10 +70,14 @@ public class MainActivity extends Activity {
     private static final String DEFAULT_FILM = "Kodak Portra 400";
     private static final long SEED_FACTOR = 1000003L;
 
-    /** Önizleme karesinin işlenecek en uzun kenarı; CPU'yu sınırlar. */
-    private static final int FILTER_MAX_SIDE = 480;
+    /** Önizleme karesinin işlenecek en uzun kenarı için üst sınırlar. */
+    private static final int FILTER_MAX_SIDE_HIGH = 720;
+    private static final int FILTER_MAX_SIDE_LOW = 480;
     /** Önizleme filtresi için kare aralığı (~20 fps); yavaş cihazda kare atlanır. */
     private static final long FILTER_FRAME_INTERVAL_MS = 50L;
+    /** 720 örnekte kare maliyeti EMA'sı bu eşiği aşarsa 480'e kalıcı düşülür. */
+    private static final float FILTER_SLOW_EMA_MS = 40f;
+    private static final int FILTER_SLOW_FRAMES_TO_DOWNGRADE = 3;
 
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -185,10 +190,21 @@ public class MainActivity extends Activity {
     private int filterBitmapIndex;
     private int filterSampleW;
     private int filterSampleH;
-    private int filterPreviewW;
-    private int filterPreviewH;
     private int filterStep = 1;
     private long filterLastFrameAt;
+    /** Tahsis edilemediği için yeniden denenmeyen örnek boyutu (0 = kayıt yok). */
+    private int filterAllocFailedW;
+    private int filterAllocFailedH;
+    /**
+     * O anki örnek uzun kenar sınırı. Açılışta cihaz kapasitesine göre seçilir;
+     * kare maliyeti artarsa önizleme iş parçacığı bunu 480'e düşürür, yeniden
+     * tahsis bir sonraki karede önizleme geri çağrı iş parçacığında olur.
+     */
+    private volatile int filterEffectiveMaxSide = FILTER_MAX_SIDE_LOW;
+    // Aşağıdakilere yalnızca preview-filter iş parçacığı dokunur.
+    private float filterCostEmaMs;
+    private boolean filterCostPrimed;
+    private int filterSlowStreak;
 
     /** 1.0 = dijital zoom yok. */
     private float zoomRatio = 1f;
@@ -217,6 +233,13 @@ public class MainActivity extends Activity {
         settings = new SettingsStore(this);
         loadStoredSettings();
         shareServer = new ShareServer(this);
+
+        // Önceki oturumdan kalan yayın kuyruğu açılışta arka planda oynatılır.
+        // scheduleReplay süreç başına tek seferliktir; ilk çekimdeki çağrısıyla çakışmaz.
+        // Depolama izni yoksa açılışta oynatma deneme sayacını yakmasın;
+        // izin sonucu dönünce aşağıda yeniden tetiklenir.
+        if (hasStoragePermission()) PublishQueue.scheduleReplay(this);
+        filterEffectiveMaxSide = preferredFilterMaxSide();
 
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -877,6 +900,7 @@ public class MainActivity extends Activity {
         boolean cameraGranted = hasCameraPermission();
         boolean storageGranted = hasStoragePermission();
 
+        if (storageGranted) PublishQueue.scheduleReplay(this);
         if (cameraGranted) openCamera();
         else setStatus(getString(R.string.status_permission));
 
@@ -1713,45 +1737,83 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Kare boyutuna göre örnek tamponlarını hazırlar. Boyut değiştiyse eski
-     * kare gizlenir; bellek ayrılamazsa aynı boyutta yeniden denenmez.
+     * Cihaz kapasitesine göre başlangıç örnek sınırını seçer. Düşük RAM'li
+     * cihazlar 480'de kalır; diğerleri en fazla 720 kullanır (kare maliyeti
+     * artarsa çalışma sırasında 480'e düşülür).
+     */
+    private int preferredFilterMaxSide() {
+        try {
+            ActivityManager manager =
+                    (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (manager != null) {
+                boolean lowRam = Build.VERSION.SDK_INT >= 19 && manager.isLowRamDevice();
+                if (lowRam || manager.getMemoryClass() < 192) {
+                    return FILTER_MAX_SIDE_LOW;
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Önizleme örnek sınırı belirlenemedi", e);
+        }
+        return FILTER_MAX_SIDE_HIGH;
+    }
+
+    /**
+     * Kare boyutuna ve o anki örnek sınırına göre örnek tamponlarını hazırlar.
+     * Boyut değiştiyse (veya maliyet nedeniyle sınır düştüyse) eski kare
+     * gizlenir; bellek ayrılamazsa önce 480 denenir, aynı boyutta tekrarlanmaz.
      */
     private boolean ensureFilterSamples(int w, int h) {
-        if (w == filterPreviewW && h == filterPreviewH) {
-            return filterSamples != null;
-        }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            final int maxSide = filterEffectiveMaxSide;
+            int step = (int) Math.ceil(Math.max(w, h) / (double) maxSide);
+            if (step < 1) step = 1;
+            final int ow = (w + step - 1) / step;
+            final int oh = (h + step - 1) / step;
+            if (ow <= 0 || oh <= 0) return false;
 
-        int step = (int) Math.ceil(Math.max(w, h) / (double) FILTER_MAX_SIDE);
-        if (step < 1) step = 1;
-        final int ow = (w + step - 1) / step;
-        final int oh = (h + step - 1) / step;
-        if (ow <= 0 || oh <= 0) return false;
+            if (ow == filterSampleW && oh == filterSampleH
+                    && filterSamples != null && filterPixels != null
+                    && filterBitmaps[0] != null && filterBitmaps[1] != null) {
+                return true;
+            }
+            if (ow == filterAllocFailedW && oh == filterAllocFailedH) return false;
 
-        try {
-            filterSamples = new byte[ow * oh * 3];
-            filterPixels = new int[ow * oh];
-            filterBitmaps[0] = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
-            filterBitmaps[1] = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Önizleme karesi için bellek ayrılamadı", e);
-            filterSamples = null;
-            filterPixels = null;
+            final byte[] samples;
+            final int[] pixels;
+            final Bitmap bitmap0;
+            final Bitmap bitmap1;
+            try {
+                samples = new byte[ow * oh * 3];
+                pixels = new int[ow * oh];
+                bitmap0 = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
+                bitmap1 = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Önizleme karesi için bellek ayrılamadı", e);
+                filterAllocFailedW = ow;
+                filterAllocFailedH = oh;
+                if (maxSide > FILTER_MAX_SIDE_LOW) {
+                    filterEffectiveMaxSide = FILTER_MAX_SIDE_LOW;
+                    continue;
+                }
+                return false;
+            }
+
+            filterSamples = samples;
+            filterPixels = pixels;
+            filterBitmaps[0] = bitmap0;
+            filterBitmaps[1] = bitmap1;
+            filterBitmapIndex = 0;
             filterSampleW = ow;
             filterSampleH = oh;
             filterStep = step;
-            filterPreviewW = w;
-            filterPreviewH = h;
-            return false;
+            filterAllocFailedW = 0;
+            filterAllocFailedH = 0;
+            // Önceki boyutun karesi görünmesin; eski nesil kare ekrana dönmesin.
+            filterGeneration++;
+            hidePreviewFilter();
+            return true;
         }
-        filterBitmapIndex = 0;
-        filterSampleW = ow;
-        filterSampleH = oh;
-        filterStep = step;
-        filterPreviewW = w;
-        filterPreviewH = h;
-        // Önceki boyutun karesi görünmesin.
-        hidePreviewFilter();
-        return true;
+        return false;
     }
 
     /** NV21 karesinden her {@code step} pikselde bir Y, V, U örneği alır. */
@@ -1776,10 +1838,35 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Kare maliyetini izler. 720 örnekte EMA üst üste yavaşsa sınırı 480'e
+     * düşürür; tamponların yeniden tahsisini sonraki kare yapar. Yalnızca
+     * {@code preview-filter} iş parçacığından çağrılır.
+     */
+    private void noteFilterFrameCost(long elapsedMs, int longestSide) {
+        if (longestSide <= FILTER_MAX_SIDE_LOW) return;
+        if (!filterCostPrimed) {
+            filterCostEmaMs = elapsedMs;
+            filterCostPrimed = true;
+        } else {
+            filterCostEmaMs = filterCostEmaMs * 0.7f + elapsedMs * 0.3f;
+        }
+        if (filterCostEmaMs > FILTER_SLOW_EMA_MS) {
+            if (++filterSlowStreak >= FILTER_SLOW_FRAMES_TO_DOWNGRADE) {
+                filterEffectiveMaxSide = FILTER_MAX_SIDE_LOW;
+                filterSlowStreak = 0;
+                Log.i(TAG, "Önizleme karesi pahalı; örnek sınırı 480'e düştü");
+            }
+        } else {
+            filterSlowStreak = 0;
+        }
+    }
+
     /** Filtreyi uygular ve hazır kareyi UI iş parçacığına devreder. */
     private void renderFilterFrame(byte[] samples, int ow, int oh,
                                    int[] pixels, Bitmap target, int generation) {
         boolean ok = false;
+        final long startedAt = SystemClock.uptimeMillis();
         try {
             previewFilter.apply(samples, ow, oh, pixels);
             target.setPixels(pixels, 0, ow, 0, 0, ow, oh);
@@ -1790,6 +1877,8 @@ public class MainActivity extends Activity {
             filterInFlight = false;
         }
         if (!ok) return;
+        noteFilterFrameCost(SystemClock.uptimeMillis() - startedAt,
+                Math.max(ow, oh));
 
         uiHandler.post(() -> {
             if (generation != filterGeneration) return;
@@ -1946,6 +2035,9 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         dismissCameraMenu();
+        // Ön plan servisi yok; arka planda süreç öldürülebilir. Sunucu arka
+        // planda kalmasın: dönüşte kullanıcı menüden yeni token ile başlatır.
+        if (shareServer != null) shareServer.stop();
         releaseCamera();
     }
 

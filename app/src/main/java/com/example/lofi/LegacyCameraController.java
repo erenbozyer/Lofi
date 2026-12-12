@@ -222,11 +222,15 @@ final class LegacyCameraController implements CameraController {
 
         if (tryApplyParameters(cam, base, picture, previewSize, orientation)) return;
 
-        // İlk kombinasyon reddedildi: desteklenen her fotoğraf boyutunu dene.
+        // İlk kombinasyon reddedildi: fotoğraf boyutları yönle tutarlı sırada
+        // denenir (önce görüntülenen oranı hedefe uyanlar, 12 MP kuralıyla);
+        // listedeki orijinal boyutlar verilir, takaslı hâlleri verilmez.
         // Vizör boyutu her denemede korunur; aksi hâlde cihazın küçük
         // varsayılan önizleme boyutu kalır ve görüntü piksellenir.
         if (pictureWH != null) {
-            for (SizeWH size : pictureWH) {
+            List<SizeWH> rankedPictures = SizeChooser.rankedPictureSizes(
+                    pictureWH, ratio.value, orientation);
+            for (SizeWH size : rankedPictures) {
                 if (size == null) continue;
                 if (size.pixels() > 12000000L) continue;
                 if (picture != null && size.width == picture.width
@@ -243,7 +247,7 @@ final class LegacyCameraController implements CameraController {
             }
             // Seçili vizör boyutuyla hiçbir fotoğraf boyutu kabul edilmediyse
             // vizör boyutunu değiştirmeden (cihaz varsayılanıyla) yeniden dene.
-            for (SizeWH size : pictureWH) {
+            for (SizeWH size : rankedPictures) {
                 if (size == null) continue;
                 if (size.pixels() > 12000000L) continue;
                 Camera.Parameters candidate;

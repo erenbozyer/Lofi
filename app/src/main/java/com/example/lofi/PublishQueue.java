@@ -131,7 +131,14 @@ public final class PublishQueue {
             }
         }, "publish-replay");
         thread.setDaemon(true);
-        thread.start();
+        try {
+            thread.start();
+        } catch (RuntimeException e) {
+            // İş parçacığı açılamazsa tek seferlik işaret geri alınır;
+            // bir sonraki çağrı (ör. ilk çekim) yeniden deneme başlatabilir.
+            REPLAY_REQUESTED.set(false);
+            Log.w(TAG, "replay thread could not start", e);
+        }
     }
 
     /** Tek bir kaydı dener; deneme sayacını önce artırıp sonra yayınlar. */

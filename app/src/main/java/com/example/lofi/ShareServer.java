@@ -70,7 +70,8 @@ public final class ShareServer {
     }
 
     private final Context app;
-    private final String token;
+    /** Her {@link #start} çağrısında yenilenir; işçi iş parçacıklarından okunur. */
+    private volatile String token;
     private final Set<Socket> clients =
             Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
     private final AtomicInteger connections = new AtomicInteger();
@@ -96,11 +97,15 @@ public final class ShareServer {
     /**
      * Sunucuyu başlatır. Port bağlama ve Wi-Fi IP çözümleme bu çağrıda
      * yapılır; kabul döngüsü ayrı {@code share-server} iş parçacığında çalışır.
+     * Her çağrıda yeni bir token üretilir; adres ({@link #getUrl}) buna göre değişir.
      *
      * @return sunucu çalışıyorsa {@code true}; Wi-Fi yok veya port doluysa {@code false}
      */
     public synchronized boolean start(Listener callback) {
         this.listener = callback;
+        // Her başlatma yeni bir adres üretir; önceki token ile açılan
+        // sayfalar ve bağlantılar bundan sonra 404 alır.
+        this.token = newToken();
         if (running) {
             notifyState();
             return true;
