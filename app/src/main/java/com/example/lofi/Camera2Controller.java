@@ -10,7 +10,7 @@ import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
-import android.hardware.camera2.StreamConfigurationMap;
+import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.camera2.TotalCaptureResult;
 import android.media.Image;
 import android.media.ImageReader;
@@ -217,7 +217,7 @@ final class Camera2Controller implements CameraController {
                 if (listener != null) listener.onCameraError(null);
                 return false;
             }
-            CameraCharacteristics chars = manager.getCharacteristics(targetId);
+            CameraCharacteristics chars = manager.getCameraCharacteristics(targetId);
             cacheCharacteristics(chars);
 
             final CountDownLatch latch = new CountDownLatch(1);
@@ -319,7 +319,7 @@ final class Camera2Controller implements CameraController {
         Float maxZoom = null;
         try {
             sensor = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
-            maxZoom = chars.get(CameraCharacteristics.SCALER_INFO_MAX_DIGITAL_ZOOM);
+            maxZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
             activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
         } catch (Exception e) {
             Log.w(TAG, "Sensör bilgileri okunamadı", e);
@@ -380,7 +380,7 @@ final class Camera2Controller implements CameraController {
 
     private int facingOf(CameraManager manager, String cameraId) {
         try {
-            Integer facing = manager.getCharacteristics(cameraId)
+            Integer facing = manager.getCameraCharacteristics(cameraId)
                     .get(CameraCharacteristics.LENS_FACING);
             if (facing != null
                     && facing == CameraCharacteristics.LENS_FACING_FRONT) {
@@ -441,7 +441,7 @@ final class Camera2Controller implements CameraController {
         List<SizeWH> out = new ArrayList<>();
         if (sizes == null) return out;
         for (Size size : sizes) {
-            if (size != null) out.add(new SizeWH(size.width(), size.height()));
+            if (size != null) out.add(new SizeWH(size.getWidth(), size.getHeight()));
         }
         return out;
     }
