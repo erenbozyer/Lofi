@@ -10,6 +10,7 @@ Yeni bir kayıt: en üste eklenir, commit mesajı `[skip ci]` içeriyorsa dökü
 
 | Tarih | Commit | Değişiklik (kısa) | Döküman |
 |---|---|---|---|
+| 2026-12-13 | `55ea00b` | Camera2 TORCH parity + CI JVM test adımı | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-12 | `21357e5` | Camera2 API isimleri düzeltildi (derleme hatası) | — bugfix |
 | 2026-12-12 | `d2841a7` | Camera2 Aşama 1: yan yana kontrolcü, varsayılan legacy | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-12 | `8713c56` | EXIF kopyalama, yön fallback, kuyruk replay, filtre 720px, Wi-Fi token | ⚠️ → bu turda `docs/*` + `README.md` + `VERSION_HISTORY.md` güncellendi |
