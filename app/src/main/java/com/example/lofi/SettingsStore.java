@@ -35,6 +35,11 @@ final class SettingsStore {
     static final String CAMERA_API_CAMERA2 = "camera2";
     static final String DEFAULT_CAMERA_API = CAMERA_API_LEGACY;
 
+    /** Burst kare sayısı (Aşama 3a); varsayılan 1 (kapalı, tek kare yolu). */
+    static final int DEFAULT_BURST_FRAMES = 1;
+    static final int MIN_BURST_FRAMES = 1;
+    static final int MAX_BURST_FRAMES = 3;
+
     private static final String KEY_LENS_ID = "lens_id";
     private static final String KEY_ASPECT_RATIO = "aspect_ratio";
     private static final String KEY_TIMER_SECONDS = "timer_seconds";
@@ -44,6 +49,7 @@ final class SettingsStore {
     private static final String KEY_FLASH_MODE = "flash_mode";
     private static final String KEY_ORIENTATION_DEGREES = "orientation_degrees";
     private static final String KEY_CAMERA_API = "camera_api";
+    private static final String KEY_BURST_FRAMES = "burst_frames";
 
     private static final String[] ASPECT_RATIOS = { "4:3", "16:9", "1:1", "3:2" };
     private static final int[] TIMERS = { 0, 3, 10 };
@@ -227,6 +233,32 @@ final class SettingsStore {
     /** Tanınmayan kamera API değerini varsayılan legacy'ye indirger. */
     static String normalizeCameraApi(String api) {
         return contains(CAMERA_APIS, api) ? api : DEFAULT_CAMERA_API;
+    }
+
+    // ------------------------------------------------------------------
+    // Burst kare sayısı (Aşama 3a; arayüzü yok, varsayılan 1 = kapalı)
+    // ------------------------------------------------------------------
+
+    /** 1..3 aralığında burst kare sayısı; bozuk değer varsayılan 1'e döner. */
+    int getBurstFrames() {
+        int value;
+        try {
+            value = prefs.getInt(KEY_BURST_FRAMES, DEFAULT_BURST_FRAMES);
+        } catch (ClassCastException e) {
+            return DEFAULT_BURST_FRAMES;
+        }
+        return normalizeBurstFrames(value);
+    }
+
+    void setBurstFrames(int frames) {
+        prefs.edit().putInt(KEY_BURST_FRAMES, normalizeBurstFrames(frames)).apply();
+    }
+
+    /** Aralık dışı burst değerini 1..3 aralığına kenetler. */
+    static int normalizeBurstFrames(int frames) {
+        if (frames < MIN_BURST_FRAMES) return MIN_BURST_FRAMES;
+        if (frames > MAX_BURST_FRAMES) return MAX_BURST_FRAMES;
+        return frames;
     }
 
     // ------------------------------------------------------------------

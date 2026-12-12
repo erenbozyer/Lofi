@@ -1,6 +1,9 @@
 package com.example.lofi;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.BitmapRegionDecoder;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.hardware.camera2.CameraAccessException;
@@ -16,11 +19,14 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.Size;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -33,8 +39,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * {@link CameraController} sözleşmesinin Camera2 uygulaması (Aşama 1).
  *
- * <p>Legacy denetleyiciyle yan yana durur; varsayılan yol hâlâ legacy'dir
- * ({@code MainActivity.USE_CAMERA2}). Bu sınıf hiçbir UI/bağımlılık eklemez:
+ * <p>Legacy denetleyiciyle yan yana durur; seçim {@code SettingsStore}'daki
+ * {@code camera_api} ayarıdır (varsayılan legacy). Bu sınıf hiçbir UI/bağımlılık eklemez:
  * {@link CameraManager} ile açılır, {@code YUV_420_888} ImageReader kareleri
  * paketlenmiş NV21'e çevrilip {@link Listener#onPreviewFrame} ile verilir,
  * JPEG ImageReader çıktısı {@link Listener#onJpegCaptured} ile
@@ -62,6 +68,10 @@ import java.util.concurrent.atomic.AtomicReference;
  *       ise geri açılır (Legacy ile aynı sıra). TORCH durumunda AE precapture
  *       tetiklemesi yapılmaz. Deklanşör sesi Camera2'de genel API ile
  *       ayarlanamadığı için yalnızca saklanır.</li>
+ *   <li>Burst (Aşama 3a): {@code burst_frames} 1 ise tek kare yolu aynen
+ *       korunur; 1'den büyükse aynı ayarlarla ardışık kareler JPEG baytı
+ *       olarak biriktirilir, 64 satırlık bantlarda {@link BurstMerger} ile
+ *       medyan birleştirilip tek JPEG teslim edilir. Varsayılan 1'dir.</li>
  * </ul>
  *
  * <p>Cihaz testi olmadan özellikle vizör dönüşü, takaslı yüzey boyutu ve
@@ -73,6 +83,10 @@ final class Camera2Controller implements CameraController {
     private static final long OPEN_TIMEOUT_MS = 3000L;
     private static final long SESSION_TIMEOUT_MS = 2000L;
     private static final long CAPTURE_WATCHDOG_MS = 6000L;
+    /** Burst hedefi: bu süre aşılırsa gelen karelerle (veya tek kareyle) bitirilir. */
+    private static final long BURST_TARGET_MS = 2000L;
+    /** Burst birleştirmede bant yüksekliği. */
+    private static final int BURST_BAND_ROWS = 64;
     /** Önizleme filtresi için YUV okuyucu uzun kenar üst sınırı (piksel). */
     private static final int MAX_YUV_READER_SIDE = 768;
 
@@ -132,6 +146,18 @@ final class Camera2Controller implements CameraController {
     private volatile int pendingCaptureToken;
     private volatile Listener pendingListener;
     private volatile Runnable captureWatchdog;
+    private volatile Runnable burstDeadline;
+
+    // Burst durumu (Aşama 3a). Kareler sıkıştırılmış JPEG baytı olarak
+    // tutulur; tam Bitmap yalnızca birleştirme sırasında bant bant açılır.
+    private final Object burstLock = new Object();
+    private final List<byte[]> burstJpegs = new ArrayList<>();
+    private int burstWantedFrames = 1;
+    private boolean burstActive;
+    private boolean burstFinishing;
+    private boolean burstTorchShot;
+    private FlashMode burstFlashMode = FlashMode.AUTO;
+    private long burstStartUptimeMs;
     /** Yalnızca kamera arka plan iş parçacığından dokunulur. */
     private byte[] previewNv21;
 
@@ -169,6 +195,7 @@ final class Camera2Controller implements CameraController {
         torchOn = false;
         pendingListener = null;
         removeWatchdog();
+        clearBurstState();
         closeSessionAndReaders();
         CameraDevice dev;
         synchronized (sessionLock) {
@@ -308,6 +335,7 @@ final class Camera2Controller implements CameraController {
         torchOn = false;
         pendingListener = null;
         removeWatchdog();
+        clearBurstState();
         closeSessionAndReaders();
         CameraDevice dev;
         synchronized (sessionLock) {
@@ -1013,10 +1041,30 @@ final class Camera2Controller implements CameraController {
         // Flaş modu çekim anında sabitlenir; still isteği bu anlık görüntüyü kullanır.
         final FlashMode shotFlashMode = flashMode;
         final boolean torchShot = shotFlashMode == FlashMode.TORCH && isTorchSupported();
+        // Burst (Aşama 3a): ayar 1 ise mevcut tek kare yolu aynen korunur.
+        // Ayar çekim anında okunur; donanım FULL değilse güvenli aralığa iner.
+        int burstRequested = SettingsStore.DEFAULT_BURST_FRAMES;
+        try {
+            burstRequested = new SettingsStore(context).getBurstFrames();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Burst ayarı okunamadı, tek kareye düşülüyor", e);
+        }
+        final int burstWanted = BurstMerger.chooseFrameCount(
+                burstRequested, isHardwareLevelFull());
+        synchronized (burstLock) {
+            burstJpegs.clear();
+            burstWantedFrames = burstWanted;
+            burstActive = burstWanted > 1;
+            burstFinishing = false;
+            burstTorchShot = torchShot;
+            burstFlashMode = shotFlashMode;
+            burstStartUptimeMs = SystemClock.uptimeMillis();
+        }
         pendingCaptureToken = shotToken;
         pendingListener = captureListener;
         captureInFlight = true;
         postCaptureWatchdog(shotToken);
+        if (burstWanted > 1) postBurstDeadline(shotToken);
 
         for (int attempt = 0; attempt < 2; attempt++) {
             if (cameraSession != shotToken || device != dev
@@ -1040,28 +1088,8 @@ final class Camera2Controller implements CameraController {
                 }
                 CaptureRequest request = buildStillRequest(dev, currentJpegReader,
                         shotFlashMode);
-                final int callbackToken = shotToken;
-                CameraCaptureSession.CaptureCallback callback =
-                        new CameraCaptureSession.CaptureCallback() {
-                            @Override
-                            public void onCaptureCompleted(
-                                    CameraCaptureSession captureSession,
-                                    CaptureRequest captureRequest,
-                                    TotalCaptureResult result) {
-                                // JPEG ImageReader üzerinden gelir.
-                            }
-
-                            @Override
-                            public void onCaptureFailed(
-                                    CameraCaptureSession captureSession,
-                                    CaptureRequest captureRequest,
-                                    CaptureFailure failure) {
-                                Log.w(TAG, "Çekim isteği başarısız: "
-                                        + (failure != null ? failure.getReason() : -1));
-                                failCapture(callbackToken);
-                            }
-                        };
-                int sequence = currentSession.capture(request, callback, bgHandler);
+                int sequence = currentSession.capture(request,
+                        captureCallbackFor(shotToken), bgHandler);
                 if (sequence >= 0) {
                     torchOn = torchShot;
                     return true;
@@ -1093,6 +1121,16 @@ final class Camera2Controller implements CameraController {
                 final int token = pendingCaptureToken;
                 final Listener captureListener = pendingListener;
                 byte[] jpeg = readJpeg(image);
+                if (isBurstActiveFor(token)) {
+                    // Burst: kareyi teslim etme; biriktir ve sıradaki kareyi iste
+                    // (veya hedef dolduysa birleştirip teslim et).
+                    if (jpeg == null || jpeg.length == 0) {
+                        failCapture(token);
+                    } else {
+                        onBurstJpeg(token, jpeg);
+                    }
+                    return;
+                }
                 if (jpeg == null || jpeg.length == 0) {
                     clearPendingCapture(token);
                     captureListener.onCaptureFailed(token);
@@ -1130,11 +1168,338 @@ final class Camera2Controller implements CameraController {
 
     private void failCapture(int token) {
         if (!captureInFlight || pendingCaptureToken != token) return;
+        boolean finishing;
+        boolean hasFrames;
+        synchronized (burstLock) {
+            finishing = burstActive && burstFinishing;
+            hasFrames = burstActive && !burstJpegs.isEmpty();
+        }
+        if (finishing) return; // finishBurst teslim yolunda; çift teslimi engelle.
+        if (hasFrames) {
+            // Kısmi burst: gelen karelerle medyan/devam et.
+            finishBurst(token);
+            return;
+        }
         Listener captureListener = pendingListener;
         clearPendingCapture(token);
         if (captureListener != null) captureListener.onCaptureFailed(token);
         turnOffTorchForToken(token);
         startPreviewInternal();
+    }
+
+    private CameraCaptureSession.CaptureCallback captureCallbackFor(final int callbackToken) {
+        return new CameraCaptureSession.CaptureCallback() {
+            @Override
+            public void onCaptureCompleted(
+                    CameraCaptureSession captureSession,
+                    CaptureRequest captureRequest,
+                    TotalCaptureResult result) {
+                // JPEG ImageReader üzerinden gelir.
+            }
+
+            @Override
+            public void onCaptureFailed(
+                    CameraCaptureSession captureSession,
+                    CaptureRequest captureRequest,
+                    CaptureFailure failure) {
+                Log.w(TAG, "Çekim isteği başarısız: "
+                        + (failure != null ? failure.getReason() : -1));
+                failCapture(callbackToken);
+            }
+        };
+    }
+
+    private boolean isBurstActiveFor(int token) {
+        if (token != pendingCaptureToken) return false;
+        synchronized (burstLock) {
+            return burstActive && !burstFinishing;
+        }
+    }
+
+    private int burstFrameCount() {
+        synchronized (burstLock) {
+            return burstJpegs.size();
+        }
+    }
+
+    private boolean isHardwareLevelFull() {
+        CameraCharacteristics chars = currentCharacteristics;
+        if (chars == null) return false;
+        try {
+            Integer level = chars.get(
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL);
+            return level != null
+                    && level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL;
+        } catch (Exception e) {
+            Log.w(TAG, "Donanım seviyesi okunamadı", e);
+            return false;
+        }
+    }
+
+    /** Burst karesi geldi: biriktir, hedef dolmadıysa sıradaki kareyi iste. */
+    private void onBurstJpeg(int token, byte[] jpeg) {
+        if (token != cameraSession || !captureInFlight) return;
+        neutralizeJpegOrientation(jpeg);
+        boolean shouldFinish;
+        synchronized (burstLock) {
+            if (!burstActive || burstFinishing || token != pendingCaptureToken) return;
+            burstJpegs.add(jpeg);
+            shouldFinish = burstJpegs.size() >= burstWantedFrames
+                    || SystemClock.uptimeMillis() - burstStartUptimeMs >= BURST_TARGET_MS;
+        }
+        if (shouldFinish) {
+            finishBurst(token);
+            return;
+        }
+        if (!issueNextBurstFrame(token)) {
+            // Sıradaki kare başlatılamadı: eldekilerle bitir (tek kare dahil).
+            failCapture(token);
+        }
+    }
+
+    /** Aynı still ayarlarıyla sıradaki burst karesini ister. */
+    private boolean issueNextBurstFrame(int token) {
+        if (token != cameraSession || !captureInFlight
+                || token != pendingCaptureToken) {
+            return false;
+        }
+        CameraDevice dev = device;
+        CameraCaptureSession currentSession = session;
+        ImageReader currentJpegReader = jpegReader;
+        if (dev == null || currentSession == null || currentJpegReader == null) {
+            return false;
+        }
+        FlashMode shotFlashMode;
+        boolean torchShot;
+        synchronized (burstLock) {
+            shotFlashMode = burstFlashMode;
+            torchShot = burstTorchShot;
+        }
+        try {
+            CaptureRequest request = buildStillRequest(dev, currentJpegReader,
+                    shotFlashMode);
+            int sequence = currentSession.capture(request,
+                    captureCallbackFor(token), bgHandler);
+            if (sequence >= 0) {
+                torchOn = torchShot;
+                return true;
+            }
+            Log.w(TAG, "Burst capture() negatif sıra döndü: " + sequence);
+        } catch (Exception e) {
+            Log.w(TAG, "Burst karesi başlatılamadı", e);
+        }
+        return false;
+    }
+
+    /**
+     * Biriken karelerle burst'ü bitirir. Tek kare kaldıysa ham JPEG aynen
+     * teslim edilir (sessiz tek kareye düşüş); hiç yoksa çağıran fail yoluna
+     * düşer. Teslim sırası tek kare yoluyla aynıdır.
+     */
+    private void finishBurst(int token) {
+        if (!captureInFlight || pendingCaptureToken != token) return;
+        List<byte[]> frames;
+        Listener captureListener = pendingListener;
+        synchronized (burstLock) {
+            if (!burstActive || burstFinishing) return;
+            burstFinishing = true;
+            frames = new ArrayList<>(burstJpegs);
+        }
+        if (frames.isEmpty()) {
+            synchronized (burstLock) { burstFinishing = false; }
+            failCapture(token);
+            return;
+        }
+        if (captureListener == null) {
+            clearPendingCapture(token);
+            turnOffTorchForToken(token);
+            startPreviewInternal();
+            return;
+        }
+        byte[] deliver;
+        if (frames.size() == 1) {
+            deliver = frames.get(0);
+        } else {
+            deliver = mergeBurstJpegs(frames);
+            if (deliver == null) {
+                Log.w(TAG, "Burst birleştirilemedi; tek kareyle devam ediliyor");
+                deliver = frames.get(0);
+            }
+        }
+        clearPendingCapture(token);
+        captureListener.onJpegCaptured(deliver, token);
+        turnOffTorchForToken(token);
+        startPreviewInternal();
+    }
+
+    /**
+     * JPEG baytlarını 64 satırlık bantlarda birleştirir: her kare
+     * {@link BitmapRegionDecoder} ile bant bant açılır, satırlar
+     * {@link BurstMerger#mergeRow} ile medyanlanır ve tek çıkış Bitmap'ine
+     * yazılır. Tepe bellek: 1 çıkış Bitmap'i + kare başına 1 bant tamponu.
+     *
+     * @return birleştirilmiş JPEG veya birleştirme yapılamadıysa null
+     */
+    private byte[] mergeBurstJpegs(List<byte[]> frames) {
+        BitmapRegionDecoder[] decoders = new BitmapRegionDecoder[frames.size()];
+        Bitmap outBitmap = null;
+        try {
+            byte[] first = frames.get(0);
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(first, 0, first.length, bounds);
+            int width = bounds.outWidth;
+            int height = bounds.outHeight;
+            if (width <= 0 || height <= 0) return null;
+
+            int validDecoders = 0;
+            for (int i = 0; i < frames.size(); i++) {
+                byte[] frame = frames.get(i);
+                try {
+                    decoders[i] = BitmapRegionDecoder.newInstance(frame, 0, frame.length);
+                } catch (IOException e) {
+                    Log.w(TAG, "Burst bandı açılamadı (" + i + ")", e);
+                    decoders[i] = null;
+                }
+                if (decoders[i] != null) validDecoders++;
+            }
+            if (validDecoders < 2) return null;
+
+            outBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            int[][] mergeRows = new int[frames.size()][];
+            int[] outRow = new int[width];
+            int[] bandOut = new int[width * BURST_BAND_ROWS];
+
+            for (int y = 0; y < height; y += BURST_BAND_ROWS) {
+                int rows = Math.min(BURST_BAND_ROWS, height - y);
+                int[][] bandFlats = new int[frames.size()][];
+                for (int f = 0; f < frames.size(); f++) {
+                    BitmapRegionDecoder decoder = decoders[f];
+                    if (decoder == null) continue;
+                    Bitmap region = null;
+                    try {
+                        region = decoder.decodeRegion(
+                                new Rect(0, y, width, y + rows), null);
+                        if (region == null || region.getWidth() != width
+                                || region.getHeight() != rows) {
+                            return null;
+                        }
+                        bandFlats[f] = new int[width * rows];
+                        region.getPixels(bandFlats[f], 0, width, 0, 0, width, rows);
+                    } finally {
+                        if (region != null) region.recycle();
+                    }
+                }
+                for (int r = 0; r < rows; r++) {
+                    for (int f = 0; f < frames.size(); f++) {
+                        if (bandFlats[f] == null) {
+                            mergeRows[f] = null;
+                        } else {
+                            if (mergeRows[f] == null || mergeRows[f].length != width) {
+                                mergeRows[f] = new int[width];
+                            }
+                            System.arraycopy(bandFlats[f], r * width,
+                                    mergeRows[f], 0, width);
+                        }
+                    }
+                    BurstMerger.mergeRow(mergeRows, frames.size(), width, outRow);
+                    System.arraycopy(outRow, 0, bandOut, r * width, width);
+                }
+                outBitmap.setPixels(bandOut, 0, width, 0, y, width, rows);
+            }
+
+            int quality = jpegQuality;
+            if (quality < 1) quality = 1;
+            if (quality > 100) quality = 100;
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            if (!outBitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)) {
+                return null;
+            }
+            // Kaynak EXIF segmentini taşı ki ExifWriter (ShotProcessor) bunu
+            // birleştirilmiş JPEG'den kopyalayabilsin.
+            return insertExifApp1(baos.toByteArray(), first);
+        } catch (Throwable t) {
+            Log.w(TAG, "Burst birleştirme başarısız", t);
+            return null;
+        } finally {
+            if (outBitmap != null) outBitmap.recycle();
+            for (BitmapRegionDecoder decoder : decoders) {
+                if (decoder != null) {
+                    try { decoder.recycle(); } catch (Exception ignored) { }
+                }
+            }
+        }
+    }
+
+    /** İlk kaynağın EXIF APP1 segmentini birleştirilmiş JPEG'in başına ekler. */
+    private static byte[] insertExifApp1(byte[] merged, byte[] source) {
+        if (merged == null || merged.length < 2 || source == null || source.length < 4) {
+            return merged;
+        }
+        if ((merged[0] & 0xFF) != 0xFF || (merged[1] & 0xFF) != 0xD8) return merged;
+        byte[] segment = extractExifApp1(source);
+        if (segment == null) return merged;
+        byte[] out = new byte[merged.length + segment.length];
+        out[0] = merged[0];
+        out[1] = merged[1];
+        System.arraycopy(segment, 0, out, 2, segment.length);
+        System.arraycopy(merged, 2, out, 2 + segment.length, merged.length - 2);
+        return out;
+    }
+
+    /** Kaynak JPEG içindeki ilk Exif APP1 segmentini (işaretçi dahil) kopyalar. */
+    private static byte[] extractExifApp1(byte[] jpeg) {
+        if (jpeg.length < 4 || (jpeg[0] & 0xFF) != 0xFF || (jpeg[1] & 0xFF) != 0xD8) {
+            return null;
+        }
+        int offset = 2;
+        while (offset + 4 <= jpeg.length) {
+            if ((jpeg[offset] & 0xFF) != 0xFF) return null;
+            int marker = jpeg[offset + 1] & 0xFF;
+            int markerOffset = offset;
+            while (marker == 0xFF) {
+                markerOffset++;
+                if (markerOffset + 1 >= jpeg.length) return null;
+                marker = jpeg[markerOffset + 1] & 0xFF;
+            }
+            offset = markerOffset;
+            if (marker == 0xDA || marker == 0xD9) return null; // SOS / EOI
+            if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+                offset += 2;
+                continue;
+            }
+            int segmentLength = ((jpeg[offset + 2] & 0xFF) << 8)
+                    | (jpeg[offset + 3] & 0xFF);
+            if (segmentLength < 2 || offset + 2 + segmentLength > jpeg.length) return null;
+            if (marker == 0xE1) {
+                int payload = offset + 4;
+                int segmentEnd = offset + 2 + segmentLength;
+                if (payload + 6 <= segmentEnd
+                        && jpeg[payload] == 'E' && jpeg[payload + 1] == 'x'
+                        && jpeg[payload + 2] == 'i' && jpeg[payload + 3] == 'f'
+                        && jpeg[payload + 4] == 0 && jpeg[payload + 5] == 0) {
+                    int copyLength = segmentEnd - offset;
+                    byte[] segment = new byte[copyLength];
+                    System.arraycopy(jpeg, offset, segment, 0, copyLength);
+                    return segment;
+                }
+                // Exif olmayan APP1 (ör. XMP): sonraki segmente devam et.
+            }
+            offset += 2 + segmentLength;
+        }
+        return null;
+    }
+
+    private void clearBurstState() {
+        removeBurstDeadline();
+        synchronized (burstLock) {
+            burstJpegs.clear();
+            burstActive = false;
+            burstFinishing = false;
+            burstWantedFrames = 1;
+            burstTorchShot = false;
+            burstStartUptimeMs = 0L;
+        }
     }
 
     /**
@@ -1173,6 +1538,7 @@ final class Camera2Controller implements CameraController {
         if (pendingCaptureToken == token) {
             pendingListener = null;
             captureInFlight = false;
+            clearBurstState();
         }
         removeWatchdog();
     }
@@ -1190,6 +1556,30 @@ final class Camera2Controller implements CameraController {
         Handler handler = bgHandler;
         if (watchdog != null && handler != null) {
             handler.removeCallbacks(watchdog);
+        }
+    }
+
+    /**
+     * Burst hedef süresi dolunca gelen karelerle bitirir (sessizce tek
+     * kareye düşüş dahil). Hiç kare yoksa mevcut watchdog devreye girer.
+     */
+    private void postBurstDeadline(final int token) {
+        Runnable deadline = () -> {
+            if (isBurstActiveFor(token) && burstFrameCount() > 0) {
+                finishBurst(token);
+            }
+        };
+        burstDeadline = deadline;
+        Handler handler = bgHandler;
+        if (handler != null) handler.postDelayed(deadline, BURST_TARGET_MS);
+    }
+
+    private void removeBurstDeadline() {
+        Runnable deadline = burstDeadline;
+        burstDeadline = null;
+        Handler handler = bgHandler;
+        if (deadline != null && handler != null) {
+            handler.removeCallbacks(deadline);
         }
     }
 
