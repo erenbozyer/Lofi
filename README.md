@@ -6,11 +6,15 @@ Karmaşık düzenleme uygulamaları ve saatler süren renk çalışmaları olmad
 ## Öne Çıkan Özellikler
 
 - **515 film tarifi.** 451 Lightroom XMP preset'i ve 64 adet 3D `.cube` LUT; klasik stoklardan sinematik görünümlere uzanan geniş bir seçki.
-- **Anında çift kayıt.** Her çekimde iki fotoğraf: `ORIG_…` dokunulmamış orijinal, `LOFI_…` seçtiğiniz filmin efektli hâli.
+- **Anında çift kayıt.** Her çekimde iki fotoğraf: `ORIG_…` hafif denoise uygulanmış ve EXIF'i korunmuş orijinal, `LOFI_…` seçtiğiniz filmin efektli hâli.
 - **Zengin renk işleme.** 256 kademeli ton eğrisi, otomatik beyaz denge, sıcaklık/tint, doygunluk+vibrance, gölge/vurgu tonlaması ve keskinleştirme.
 - **Analog doku.** Deterministik film greni, halation (ışık sızıntısı), bloom ve vignette ile her kareye organik bir karakter.
 - **Beklemesiz çekim.** 12 karelik rulo, kare sayacı veya laboratuvar beklemesi yok; deklanşöre bastığınız an sonuç hazır.
 - **Sade ve odaklı arayüz.** Tam ekran vizör, yarı saydam, yuvarlatılmış üst bilgi çubuğu, büyük dairesel deklanşör ve ayrı Film ve Galeri düğmeleri; koyu kahve, krem ve amber tonlarında sıcak bir tema.
+- **Kamera kontrolü.** Dijital zoom, manuel yön (0/90/180/270), en-boy oranı, 3/10 sn zamanlayıcı, dört modlu flaş ve el feneri; ayarlar kalıcıdır.
+- **Canlı film önizlemesi.** Vizörde seçili film/LUT'un ton ve renk görünümünü çekimden önce görün.
+- **Wi-Fi paylaşımı.** Aynı ağdaki bir cihazdan token korumalı adresle fotoğrafları görüntüleyip indir (ZIP dahil).
+- **Aranabilir film seçici.** 515 tarif içinde arama, marka ve efekt türü filtreleri.
 - **Galerinizde.** Son çekimleri uygulama içinden görüntüleyin; fotoğraflar Android galerinizde `Pictures/Lofi` albümüne de kaydedilir.
 
 ## Nasıl Çalışır?
