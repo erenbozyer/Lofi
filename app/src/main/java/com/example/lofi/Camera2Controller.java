@@ -13,10 +13,12 @@ import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.camera2.TotalCaptureResult;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
@@ -26,6 +28,7 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -72,6 +75,10 @@ import java.util.concurrent.atomic.AtomicReference;
  *       korunur; 1'den büyükse aynı ayarlarla ardışık kareler JPEG baytı
  *       olarak biriktirilir, 64 satırlık bantlarda {@link BurstMerger} ile
  *       medyan birleştirilip tek JPEG teslim edilir. Varsayılan 1'dir.</li>
+ *   <li>RAW (Aşama 4, deneysel): yalnızca API 24+, RAW yeteneği olan cihazda ve
+ *       {@code raw_capture=true} iken still oturumuna ek {@code RAW_SENSOR}
+ *       okuyucu eklenir; JPEG hattı aynen gider, DNG ayrı iş parçacığında
+ *       yazılır. Herhangi bir RAW hatası sessizce atlanır.</li>
  * </ul>
  *
  * <p>Cihaz testi olmadan özellikle vizör dönüşü, takaslı yüzey boyutu ve
@@ -100,6 +107,10 @@ final class Camera2Controller implements CameraController {
     private volatile CameraCaptureSession session;
     private volatile ImageReader jpegReader;
     private volatile ImageReader yuvReader;
+    /** Deneysel RAW okuyucu; yalnızca RAW'lı oturum basamağında kurulur. */
+    private volatile ImageReader rawReader;
+    /** Bekleyen RAW çekimi (sonuç + görüntü korelasyonu); bkz. RawPending. */
+    private volatile RawPending rawPending;
     private volatile CameraCharacteristics currentCharacteristics;
     private volatile String currentCameraIdString;
     private volatile List<String> lensIdsCache = new ArrayList<>();
@@ -145,6 +156,12 @@ final class Camera2Controller implements CameraController {
 
     private volatile int pendingCaptureToken;
     private volatile Listener pendingListener;
+    /**
+     * RAW sağlamlaştırması: bekleyen çekimin uçuşan isteği RAW hedefi içeriyor
+     * mu ve aynı çekim için JPEG-only retry tüketildi mi? (toplam deneme ≤ 2)
+     */
+    private volatile boolean rawAttemptForPendingShot;
+    private volatile boolean rawJpegOnlyRetryDone;
     private volatile Runnable captureWatchdog;
     private volatile Runnable burstDeadline;
 
@@ -160,6 +177,29 @@ final class Camera2Controller implements CameraController {
     private long burstStartUptimeMs;
     /** Yalnızca kamera arka plan iş parçacığından dokunulur. */
     private byte[] previewNv21;
+
+    /**
+     * Bir RAW çekiminin iki parçası: {@link CaptureResult} (çekim geri
+     * çağrısından) ve RAW {@link Image} (okuyucu dinleyicisinden). Hangisi
+     * önce gelirse gelsin öbürü saklanır; ikisi tamam olunca yazma ayrı
+     * iş parçacığına devredilir ve görüntü sahipliği yazıcıya geçer.
+     * Alanlar yalnızca bu nesne üzerinden senkronize edilir.
+     */
+    private static final class RawPending {
+        final int token;
+        final CameraCharacteristics characteristics;
+        final long shotTimeMs;
+        CaptureResult result;
+        Image image;
+        boolean writerStarted;
+        boolean abandoned;
+
+        RawPending(int token, CameraCharacteristics characteristics, long shotTimeMs) {
+            this.token = token;
+            this.characteristics = characteristics;
+            this.shotTimeMs = shotTimeMs;
+        }
+    }
 
     Camera2Controller(Context context) {
         this.context = context.getApplicationContext();
@@ -530,11 +570,13 @@ final class Camera2Controller implements CameraController {
         return best != null ? best : oriented;
     }
 
-    private static void addLevel(List<int[]> levels, int useJpeg, int useYuv, int swap) {
+    private static void addLevel(List<int[]> levels, int useJpeg, int useYuv,
+                                 int swap, int useRaw) {
         for (int[] level : levels) {
-            if (level[0] == useJpeg && level[1] == useYuv && level[2] == swap) return;
+            if (level[0] == useJpeg && level[1] == useYuv && level[2] == swap
+                    && level[3] == useRaw) return;
         }
-        levels.add(new int[]{useJpeg, useYuv, swap});
+        levels.add(new int[]{useJpeg, useYuv, swap, useRaw});
     }
 
     /**
@@ -548,6 +590,7 @@ final class Camera2Controller implements CameraController {
         List<SizeWH> jpegSizes = new ArrayList<>();
         List<SizeWH> yuvSizes = new ArrayList<>();
         List<SizeWH> surfaceSizes = new ArrayList<>();
+        List<SizeWH> rawSizes = new ArrayList<>();
         CameraCharacteristics chars = currentCharacteristics;
         try {
             if (chars != null) {
@@ -562,6 +605,19 @@ final class Camera2Controller implements CameraController {
             }
         } catch (Exception e) {
             Log.w(TAG, "Çıkış boyutları okunamadı", e);
+        }
+        // RAW boyutları ayrı dene: desteklenmeyen format JPEG/YUV listelerini
+        // düşürmesin; RAW yalnızca API 24+ ve yetenek + ayar açıkken etkinleşir.
+        if (Build.VERSION.SDK_INT >= 24 && chars != null) {
+            try {
+                StreamConfigurationMap map = chars.get(
+                        CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                if (map != null) {
+                    rawSizes = toSizeWHList(map.getOutputSizes(ImageFormat.RAW_SENSOR));
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "RAW boyutları okunamadı, RAW kapatılıyor", e);
+            }
         }
         jpegSizesCache = jpegSizes;
 
@@ -590,17 +646,29 @@ final class Camera2Controller implements CameraController {
         currentPictureSize = picture;
         currentPreviewSize = preview;
 
+        // RAW basamakları en önce denenir; kurulamazsa aynı merdiven RAW'sız
+        // yinelenir, böylece RAW reddi JPEG hattını hiç etkilemez.
+        boolean rawEnabled = picture != null && !rawSizes.isEmpty()
+                && isRawCaptureSettingEnabled() && isRawCapabilitySupported(chars);
+        SizeWH rawSize = rawEnabled ? chooseRawSize(rawSizes, picture) : null;
+        if (rawSize == null) rawEnabled = false;
+
         boolean rotated = SizeChooser.isRotatedOrientation(orientationDegrees);
+        int useJpeg = picture != null ? 1 : 0;
+        int useYuv = yuvReaderSize != null ? 1 : 0;
         List<int[]> levels = new ArrayList<>();
-        addLevel(levels, picture != null ? 1 : 0, yuvReaderSize != null ? 1 : 0,
-                rotated ? 1 : 0);
-        addLevel(levels, picture != null ? 1 : 0, yuvReaderSize != null ? 1 : 0, 0);
-        addLevel(levels, picture != null ? 1 : 0, 0, 0);
-        addLevel(levels, 0, 0, 0);
+        if (rawEnabled) {
+            addLevel(levels, useJpeg, useYuv, rotated ? 1 : 0, 1);
+            addLevel(levels, useJpeg, useYuv, 0, 1);
+        }
+        addLevel(levels, useJpeg, useYuv, rotated ? 1 : 0, 0);
+        addLevel(levels, useJpeg, useYuv, 0, 0);
+        addLevel(levels, useJpeg, 0, 0, 0);
+        addLevel(levels, 0, 0, 0, 0);
 
         for (int[] level : levels) {
             if (tryCreateSession(level[0] == 1, level[1] == 1, level[2] == 1,
-                    picture, preview, yuvReaderSize)) {
+                    picture, preview, yuvReaderSize, level[3] == 1, rawSize)) {
                 return true;
             }
         }
@@ -609,7 +677,8 @@ final class Camera2Controller implements CameraController {
     }
 
     private boolean tryCreateSession(boolean useJpeg, boolean useYuv, boolean swapSurface,
-                                     SizeWH picture, SizeWH preview, SizeWH yuvSize) {
+                                     SizeWH picture, SizeWH preview, SizeWH yuvSize,
+                                     boolean useRaw, SizeWH rawSize) {
         closeSessionAndReaders();
         CameraDevice dev = device;
         if (dev == null) return false;
@@ -628,6 +697,7 @@ final class Camera2Controller implements CameraController {
         final int creationToken = cameraSession;
         ImageReader newJpegReader = null;
         ImageReader newYuvReader = null;
+        ImageReader newRawReader = null;
         try {
             if (useJpeg && picture != null) {
                 newJpegReader = ImageReader.newInstance(
@@ -655,12 +725,21 @@ final class Camera2Controller implements CameraController {
                 }, bgHandler);
                 yuvReader = newYuvReader;
             }
+            if (useRaw && rawSize != null) {
+                newRawReader = ImageReader.newInstance(
+                        rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 1);
+                newRawReader.setOnImageAvailableListener(
+                        rawListenerFor(newRawReader), bgHandler);
+                rawReader = newRawReader;
+            }
         } catch (Exception e) {
             Log.w(TAG, "ImageReader kurulamadı", e);
             closeReaderQuietly(newJpegReader);
             if (jpegReader == newJpegReader) jpegReader = null;
             closeReaderQuietly(newYuvReader);
             if (yuvReader == newYuvReader) yuvReader = null;
+            closeReaderQuietly(newRawReader);
+            if (rawReader == newRawReader) rawReader = null;
             return false;
         }
 
@@ -668,6 +747,7 @@ final class Camera2Controller implements CameraController {
         if (previewSurface != null) outputs.add(previewSurface);
         if (newJpegReader != null) outputs.add(newJpegReader.getSurface());
         if (newYuvReader != null) outputs.add(newYuvReader.getSurface());
+        if (newRawReader != null) outputs.add(newRawReader.getSurface());
         if (outputs.isEmpty()) {
             closeSessionAndReaders();
             return false;
@@ -724,6 +804,7 @@ final class Camera2Controller implements CameraController {
         CameraCaptureSession oldSession;
         ImageReader oldJpeg;
         ImageReader oldYuv;
+        ImageReader oldRaw;
         synchronized (sessionLock) {
             oldSession = session;
             session = null;
@@ -731,12 +812,17 @@ final class Camera2Controller implements CameraController {
             jpegReader = null;
             oldYuv = yuvReader;
             yuvReader = null;
+            oldRaw = rawReader;
+            rawReader = null;
             repeatingActive = false;
             previewRunning = false;
             // Oturum kapanınca TORCH fiziksel olarak söner; seçim korunur,
             // sonraki startPreviewInternal() yeniden açar.
             torchOn = false;
         }
+        // Bekleyen RAW görüntüsü varsa sahipliği burada bırak; yazıcı iş
+        // parçacığı başladıysa görüntüyü o kapatır (bkz. abandonRawPending).
+        abandonRawPending(rawPending);
         if (oldYuv != null) {
             try { oldYuv.setOnImageAvailableListener(null, null); }
             catch (Exception ignored) { }
@@ -745,12 +831,17 @@ final class Camera2Controller implements CameraController {
             try { oldJpeg.setOnImageAvailableListener(null, null); }
             catch (Exception ignored) { }
         }
+        if (oldRaw != null) {
+            try { oldRaw.setOnImageAvailableListener(null, null); }
+            catch (Exception ignored) { }
+        }
         if (oldSession != null) {
             try { oldSession.stopRepeating(); } catch (Exception ignored) { }
             try { oldSession.close(); } catch (Exception ignored) { }
         }
         closeReaderQuietly(oldJpeg);
         closeReaderQuietly(oldYuv);
+        closeReaderQuietly(oldRaw);
     }
 
     private static void closeReaderQuietly(ImageReader reader) {
@@ -864,9 +955,26 @@ final class Camera2Controller implements CameraController {
     private CaptureRequest buildStillRequest(CameraDevice dev, ImageReader targetReader,
                                              FlashMode effectiveFlashMode)
             throws CameraAccessException {
+        return buildStillRequest(dev, targetReader, effectiveFlashMode, false);
+    }
+
+    /**
+     * @param includeRaw true ise aynı tek kare isteğine RAW okuyucu yüzeyi de
+     *                   eklenir (JPEG + RAW aynı pozlama, tek sonuç nesnesi)
+     */
+    private CaptureRequest buildStillRequest(CameraDevice dev, ImageReader targetReader,
+                                             FlashMode effectiveFlashMode,
+                                             boolean includeRaw)
+            throws CameraAccessException {
         CaptureRequest.Builder builder = dev.createCaptureRequest(
                 CameraDevice.TEMPLATE_STILL_CAPTURE);
         builder.addTarget(targetReader.getSurface());
+        if (includeRaw) {
+            ImageReader currentRawReader = rawReader;
+            if (currentRawReader != null) {
+                builder.addTarget(currentRawReader.getSurface());
+            }
+        }
         applyCommonRequestSettings(builder, true, effectiveFlashMode);
         int quality = jpegQuality;
         if (quality < 1) quality = 1;
@@ -1051,6 +1159,19 @@ final class Camera2Controller implements CameraController {
         }
         final int burstWanted = BurstMerger.chooseFrameCount(
                 burstRequested, isHardwareLevelFull());
+        // RAW (Aşama 4): okuyucu oturumda kuruluysa ve ayar/yetenek hâlâ
+        // açıksa bu deklanşör için bir RAW bekleyeni aç. Burst'te RAW
+        // yalnızca ilk karede istenir (bkz. issueNextBurstFrame).
+        final boolean rawShot = rawReader != null
+                && Build.VERSION.SDK_INT >= 24
+                && isRawCaptureSettingEnabled()
+                && isRawCapabilitySupported(currentCharacteristics);
+        if (rawShot) {
+            beginRawPending(shotToken, currentCharacteristics,
+                    System.currentTimeMillis());
+        } else if (rawPending != null) {
+            abandonRawPending(rawPending);
+        }
         synchronized (burstLock) {
             burstJpegs.clear();
             burstWantedFrames = burstWanted;
@@ -1062,6 +1183,8 @@ final class Camera2Controller implements CameraController {
         }
         pendingCaptureToken = shotToken;
         pendingListener = captureListener;
+        rawAttemptForPendingShot = rawShot;
+        rawJpegOnlyRetryDone = false;
         captureInFlight = true;
         postCaptureWatchdog(shotToken);
         if (burstWanted > 1) postBurstDeadline(shotToken);
@@ -1070,6 +1193,7 @@ final class Camera2Controller implements CameraController {
             if (cameraSession != shotToken || device != dev
                     || session != currentSession || jpegReader != currentJpegReader) {
                 clearPendingCapture(shotToken);
+                abandonRawPendingForToken(shotToken);
                 turnOffTorchForToken(shotToken);
                 return false;
             }
@@ -1086,8 +1210,13 @@ final class Camera2Controller implements CameraController {
                     // Still isteği aşağıda TORCH'u yeniden uygular.
                     torchOn = false;
                 }
+                // RAW yalnızca ilk denemede; senkron başarısızlıkta mevcut
+                // tek retry JPEG-only gider (RAW JPEG'i engelleyemez).
+                final boolean attemptRaw = rawShot && attempt == 0;
+                rawAttemptForPendingShot = attemptRaw;
+                if (attempt == 1) rawJpegOnlyRetryDone = true;
                 CaptureRequest request = buildStillRequest(dev, currentJpegReader,
-                        shotFlashMode);
+                        shotFlashMode, attemptRaw);
                 int sequence = currentSession.capture(request,
                         captureCallbackFor(shotToken), bgHandler);
                 if (sequence >= 0) {
@@ -1099,11 +1228,14 @@ final class Camera2Controller implements CameraController {
                 Log.w(TAG, "Çekim başlatılamadı (deneme " + (attempt + 1) + ")", e);
             }
             if (attempt == 0) {
-                // Legacy gibi önizlemeyi yeniden kurup bir kez daha dene.
+                // İlk deneme başlatılamadı: RAW bekleyenini güvenli kapat,
+                // Legacy gibi önizlemeyi yeniden kurup JPEG-only bir kez daha dene.
+                abandonRawPendingForToken(shotToken);
                 startPreviewInternal();
             }
         }
         clearPendingCapture(shotToken);
+        abandonRawPendingForToken(shotToken);
         turnOffTorchForToken(shotToken);
         return false;
     }
@@ -1132,12 +1264,10 @@ final class Camera2Controller implements CameraController {
                     return;
                 }
                 if (jpeg == null || jpeg.length == 0) {
-                    clearPendingCapture(token);
-                    captureListener.onCaptureFailed(token);
-                    // Legacy JPEG finally sırası: bildir -> TORCH'u söndür ->
-                    // vizörü yeniden başlat (seçiliyse geri açılır).
-                    turnOffTorchForToken(token);
-                    startPreviewInternal();
+                    // failCapture, RAW'lı denemede önce tek seferlik JPEG-only
+                    // retry'ı dener; RAW yoksa mevcut fail sırasının aynısıdır
+                    // (bildir -> TORCH'u söndür -> vizörü yeniden başlat).
+                    failCapture(token);
                     return;
                 }
                 neutralizeJpegOrientation(jpeg);
@@ -1166,6 +1296,198 @@ final class Camera2Controller implements CameraController {
         return bytes;
     }
 
+    // ------------------------------------------------------------------
+    // Deneysel RAW (Aşama 4; varsayılan kapalı, hatalar sessizce atlanır)
+    // ------------------------------------------------------------------
+
+    /** {@code raw_capture} ayarı; API 24 altında ve hatada kapalı sayılır. */
+    private boolean isRawCaptureSettingEnabled() {
+        if (Build.VERSION.SDK_INT < 24) return false;
+        try {
+            return new SettingsStore(context).isRawCaptureEnabled();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "RAW ayarı okunamadı, RAW kapalı sayılıyor", e);
+            return false;
+        }
+    }
+
+    /** Cihaz RAW yeteneği taşıyor mu? (REQUEST_AVAILABLE_CAPABILITIES_RAW) */
+    private boolean isRawCapabilitySupported(CameraCharacteristics chars) {
+        if (Build.VERSION.SDK_INT < 24 || chars == null) return false;
+        try {
+            int[] capabilities = chars.get(
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+            if (capabilities == null) return false;
+            for (int capability : capabilities) {
+                if (capability
+                        == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            Log.w(TAG, "RAW yeteneği okunamadı, RAW kapatılıyor", e);
+            return false;
+        }
+    }
+
+    /** RAW boyutu: JPEG boyutuyla birebir eşleşen, yoksa en büyük boyut. */
+    private static SizeWH chooseRawSize(List<SizeWH> rawSizes, SizeWH picture) {
+        if (rawSizes == null || rawSizes.isEmpty()) return null;
+        if (picture != null) {
+            for (SizeWH size : rawSizes) {
+                if (size != null && size.equals(picture)) return size;
+            }
+        }
+        SizeWH best = null;
+        long bestPixels = -1L;
+        for (SizeWH size : rawSizes) {
+            if (size != null && size.pixels() > bestPixels) {
+                best = size;
+                bestPixels = size.pixels();
+            }
+        }
+        return best;
+    }
+
+    private ImageReader.OnImageAvailableListener rawListenerFor(
+            final ImageReader reader) {
+        return imageReader -> {
+            Image image = null;
+            boolean handedOff = false;
+            try {
+                image = imageReader.acquireLatestImage();
+                if (image == null) return;
+                if (reader != rawReader) return;
+                // Sahiplik bekleyene geçerse görüntü orada kapatılır;
+                // geçmezse aşağıdaki finally kapatır.
+                handedOff = storeRawImage(image);
+            } catch (Exception e) {
+                Log.w(TAG, "RAW görüntüsü işlenemedi, RAW atlanıyor", e);
+            } finally {
+                if (!handedOff) closeImageQuietly(image);
+            }
+        };
+    }
+
+    /** Görüntüyü bekleyene saklar; sahiplik alındıysa true döner. */
+    private boolean storeRawImage(Image image) {
+        RawPending pending = rawPending;
+        if (pending == null) return false;
+        synchronized (pending) {
+            if (pending.abandoned || pending.image != null) return false;
+            pending.image = image;
+        }
+        maybeStartRawWriter(pending);
+        return true;
+    }
+
+    private void beginRawPending(int token, CameraCharacteristics chars,
+                                 long shotTimeMs) {
+        RawPending previous = rawPending;
+        rawPending = new RawPending(token, chars, shotTimeMs);
+        if (previous != null) abandonRawPending(previous);
+    }
+
+    private void onRawCaptureResult(int token, CaptureResult result) {
+        RawPending pending = rawPending;
+        if (pending == null || result == null || pending.token != token) return;
+        synchronized (pending) {
+            if (pending.abandoned || pending.result != null) return;
+            pending.result = result;
+        }
+        maybeStartRawWriter(pending);
+    }
+
+    /**
+     * Sonuç + görüntü ikisi de geldiyse yazmayı ayrı iş parçacığında başlatır.
+     * Böylece büyük DNG yazımı kamera iş parçacığını (JPEG hattını) bloklamaz.
+     * Görüntü sahipliği yazıcıya geçer; her durumda yazıcı kapatır.
+     */
+    private void maybeStartRawWriter(final RawPending pending) {
+        final Image imageToWrite;
+        final CaptureResult resultToWrite;
+        final CameraCharacteristics charsToWrite;
+        final long shotTimeMs;
+        synchronized (pending) {
+            if (pending.abandoned || pending.writerStarted
+                    || pending.result == null || pending.image == null) {
+                return;
+            }
+            pending.writerStarted = true;
+            imageToWrite = pending.image;
+            resultToWrite = pending.result;
+            charsToWrite = pending.characteristics;
+            shotTimeMs = pending.shotTimeMs;
+        }
+        Thread writer = new Thread(() -> {
+            File dngFile = null;
+            try {
+                if (Build.VERSION.SDK_INT >= 24) {
+                    dngFile = RawSaver.writeDng(context, charsToWrite,
+                            resultToWrite, imageToWrite);
+                    if (dngFile != null) {
+                        GalleryPublisher.publishRaw(context, dngFile,
+                                "RAW_" + shotTimeMs + "_"
+                                        + Long.toHexString(System.nanoTime()) + ".dng");
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "RAW kaydı atlandı", e);
+            } finally {
+                closeImageQuietly(imageToWrite);
+                deleteQuietly(dngFile);
+                synchronized (pending) {
+                    pending.image = null;
+                    pending.result = null;
+                }
+                if (rawPending == pending) rawPending = null;
+            }
+        }, "lofi-raw-dng");
+        try {
+            writer.start();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "RAW yazıcı iş parçacığı başlatılamadı, RAW atlanıyor", e);
+            closeImageQuietly(imageToWrite);
+            synchronized (pending) {
+                pending.image = null;
+                pending.result = null;
+            }
+            if (rawPending == pending) rawPending = null;
+        }
+    }
+
+    /**
+     * Bekleyeni iptal eder. Yazıcı başlamadıysa saklı görüntü burada kapatılır;
+     * başladıysa sahiplik yazıcıdadır, yalnızca işaret bırakılır.
+     */
+    private void abandonRawPending(RawPending pending) {
+        if (pending == null) return;
+        Image toClose = null;
+        synchronized (pending) {
+            pending.abandoned = true;
+            if (!pending.writerStarted && pending.image != null) {
+                toClose = pending.image;
+                pending.image = null;
+            }
+        }
+        if (rawPending == pending) rawPending = null;
+        closeImageQuietly(toClose);
+    }
+
+    private void abandonRawPendingForToken(int token) {
+        RawPending pending = rawPending;
+        if (pending != null && pending.token == token) {
+            abandonRawPending(pending);
+        }
+    }
+
+    private static void deleteQuietly(File file) {
+        try {
+            if (file != null && file.exists()) file.delete();
+        } catch (Exception ignored) { }
+    }
+
     private void failCapture(int token) {
         if (!captureInFlight || pendingCaptureToken != token) return;
         boolean finishing;
@@ -1180,11 +1502,66 @@ final class Camera2Controller implements CameraController {
             finishBurst(token);
             return;
         }
+        // RAW sağlamlaştırması: RAW hedefli ilk deneme async başarısız olduysa
+        // (onCaptureFailed / sonuç gelmemesi -> watchdog) RAW bekleyenini
+        // kapatıp aynı çekim için tek seferlik JPEG-only retry dene. Retry
+        // başlatılırsa dinleyiciye hata bildirilmez, bekleyen durum korunur;
+        // retry da başarısızsa aşağıdaki mevcut fail yolu aynen işler.
+        if (rawAttemptForPendingShot && !rawJpegOnlyRetryDone) {
+            rawJpegOnlyRetryDone = true;
+            rawAttemptForPendingShot = false;
+            abandonRawPendingForToken(token);
+            if (retryStillWithoutRaw(token)) {
+                removeWatchdog();
+                postCaptureWatchdog(token);
+                return;
+            }
+        }
         Listener captureListener = pendingListener;
         clearPendingCapture(token);
+        abandonRawPendingForToken(token);
         if (captureListener != null) captureListener.onCaptureFailed(token);
         turnOffTorchForToken(token);
         startPreviewInternal();
+    }
+
+    /**
+     * RAW'sız (JPEG-only) tek retry still isteği gönderir. Flaş/TORCH anlık
+     * görüntüsü çekimde saklananlarla aynıdır; başarısızsa false döner ve
+     * çağıran mevcut fail yoluna düşer. Toplam deneme sayısı 2'yi aşmaz:
+     * bu yol yalnızca ilk (RAW'lı) deneme async başarısızsa bir kez tüketilir.
+     */
+    private boolean retryStillWithoutRaw(int token) {
+        if (token != cameraSession || !captureInFlight
+                || token != pendingCaptureToken) {
+            return false;
+        }
+        CameraDevice dev = device;
+        CameraCaptureSession currentSession = session;
+        ImageReader currentJpegReader = jpegReader;
+        if (dev == null || currentSession == null || currentJpegReader == null) {
+            return false;
+        }
+        FlashMode shotFlashMode;
+        boolean torchShot;
+        synchronized (burstLock) {
+            shotFlashMode = burstFlashMode;
+            torchShot = burstTorchShot;
+        }
+        try {
+            CaptureRequest request = buildStillRequest(dev, currentJpegReader,
+                    shotFlashMode, false);
+            int sequence = currentSession.capture(request,
+                    captureCallbackFor(token), bgHandler);
+            if (sequence >= 0) {
+                torchOn = torchShot;
+                return true;
+            }
+            Log.w(TAG, "JPEG-only retry capture() negatif sıra döndü: " + sequence);
+        } catch (Exception e) {
+            Log.w(TAG, "JPEG-only retry başlatılamadı", e);
+        }
+        return false;
     }
 
     private CameraCaptureSession.CaptureCallback captureCallbackFor(final int callbackToken) {
@@ -1194,7 +1571,9 @@ final class Camera2Controller implements CameraController {
                     CameraCaptureSession captureSession,
                     CaptureRequest captureRequest,
                     TotalCaptureResult result) {
-                // JPEG ImageReader üzerinden gelir.
+                // JPEG ImageReader üzerinden gelir; RAW bekleyeni varsa
+                // sonuç buradan korelasyona girer (DngCreator girdisi).
+                onRawCaptureResult(callbackToken, result);
             }
 
             @Override
@@ -1538,6 +1917,8 @@ final class Camera2Controller implements CameraController {
         if (pendingCaptureToken == token) {
             pendingListener = null;
             captureInFlight = false;
+            rawAttemptForPendingShot = false;
+            rawJpegOnlyRetryDone = false;
             clearBurstState();
         }
         removeWatchdog();

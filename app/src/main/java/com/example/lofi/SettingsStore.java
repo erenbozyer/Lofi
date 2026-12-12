@@ -40,6 +40,9 @@ final class SettingsStore {
     static final int MIN_BURST_FRAMES = 1;
     static final int MAX_BURST_FRAMES = 3;
 
+    /** Deneysel RAW (DNG) çekim (Aşama 4); varsayılan kapalı. */
+    static final boolean DEFAULT_RAW_CAPTURE_ENABLED = false;
+
     private static final String KEY_LENS_ID = "lens_id";
     private static final String KEY_ASPECT_RATIO = "aspect_ratio";
     private static final String KEY_TIMER_SECONDS = "timer_seconds";
@@ -50,6 +53,7 @@ final class SettingsStore {
     private static final String KEY_ORIENTATION_DEGREES = "orientation_degrees";
     private static final String KEY_CAMERA_API = "camera_api";
     private static final String KEY_BURST_FRAMES = "burst_frames";
+    private static final String KEY_RAW_CAPTURE = "raw_capture";
 
     private static final String[] ASPECT_RATIOS = { "4:3", "16:9", "1:1", "3:2" };
     private static final int[] TIMERS = { 0, 3, 10 };
@@ -259,6 +263,23 @@ final class SettingsStore {
         if (frames < MIN_BURST_FRAMES) return MIN_BURST_FRAMES;
         if (frames > MAX_BURST_FRAMES) return MAX_BURST_FRAMES;
         return frames;
+    }
+
+    // ------------------------------------------------------------------
+    // Deneysel RAW (DNG) çekim (Aşama 4; arayüzü yok, varsayılan kapalı)
+    // ------------------------------------------------------------------
+
+    /** RAW çekim etkin mi? Varsayılan kapalı; bozuk değer kapalıya döner. */
+    boolean isRawCaptureEnabled() {
+        try {
+            return prefs.getBoolean(KEY_RAW_CAPTURE, DEFAULT_RAW_CAPTURE_ENABLED);
+        } catch (ClassCastException e) {
+            return DEFAULT_RAW_CAPTURE_ENABLED;
+        }
+    }
+
+    void setRawCaptureEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_RAW_CAPTURE, enabled).apply();
     }
 
     // ------------------------------------------------------------------
