@@ -55,8 +55,12 @@ import java.util.concurrent.atomic.AtomicReference;
  *       {@code ExifWriter} kopyasıyla ikinci dönüş engellenir.</li>
  *   <li>Oturum, yüzey + JPEG + YUV birleşimi LEGACY cihazlarda reddedilirse
  *       giderek basitleşen basamaklarla yeniden denenir.</li>
- *   <li>TORCH bu aşamada desteklenmez: destek listesinde yoktur, sessizce
- *       kapalı flaşla çekim yapılır. Deklanşör sesi Camera2'de genel API ile
+ *   <li>TORCH (Aşama 2): {@code FLASH_INFO_AVAILABLE} true ve desteklenen
+ *       AE modlarında {@code CONTROL_AE_MODE_ON} varsa destek listesine girer;
+ *       vizörde sürekli yanar, still capture'da {@code FLASH_MODE_TORCH} kalır,
+ *       JPEG/başarısızlık bitişinde söner ve vizör yeniden başlayınca seçili
+ *       ise geri açılır (Legacy ile aynı sıra). TORCH durumunda AE precapture
+ *       tetiklemesi yapılmaz. Deklanşör sesi Camera2'de genel API ile
  *       ayarlanamadığı için yalnızca saklanır.</li>
  * </ul>
  *
@@ -118,6 +122,12 @@ final class Camera2Controller implements CameraController {
     private int jpegQuality = SettingsStore.DEFAULT_JPEG_QUALITY;
     private boolean shutterSoundEnabled = SettingsStore.DEFAULT_SHUTTER_SOUND_ENABLED;
     private volatile FlashMode flashMode = FlashMode.AUTO;
+    /**
+     * O anki tekrarlı/still isteğinde TORCH'un fiziksel durumu. Seçili mod
+     * {@link #flashMode}'da ayrıca korunur; vizör durunca/oturum kapanınca
+     * söner, vizör yeniden başlayınca seçili mod TORCH ise geri açılır.
+     */
+    private volatile boolean torchOn;
 
     private volatile int pendingCaptureToken;
     private volatile Listener pendingListener;
@@ -156,6 +166,7 @@ final class Camera2Controller implements CameraController {
         previewRunning = false;
         repeatingActive = false;
         captureInFlight = false;
+        torchOn = false;
         pendingListener = null;
         removeWatchdog();
         closeSessionAndReaders();
@@ -294,6 +305,7 @@ final class Camera2Controller implements CameraController {
         previewRunning = false;
         repeatingActive = false;
         captureInFlight = false;
+        torchOn = false;
         pendingListener = null;
         removeWatchdog();
         closeSessionAndReaders();
@@ -693,6 +705,9 @@ final class Camera2Controller implements CameraController {
             yuvReader = null;
             repeatingActive = false;
             previewRunning = false;
+            // Oturum kapanınca TORCH fiziksel olarak söner; seçim korunur,
+            // sonraki startPreviewInternal() yeniden açar.
+            torchOn = false;
         }
         if (oldYuv != null) {
             try { oldYuv.setOnImageAvailableListener(null, null); }
@@ -746,6 +761,7 @@ final class Camera2Controller implements CameraController {
     public void stopPreview() {
         synchronized (sessionLock) {
             previewRunning = false;
+            torchOn = false;
             CameraCaptureSession currentSession = session;
             if (repeatingActive && currentSession != null) {
                 try { currentSession.stopRepeating(); } catch (Exception ignored) { }
@@ -765,8 +781,12 @@ final class Camera2Controller implements CameraController {
             if (repeatingActive && previewRunning) return true;
             if (previewSurface() == null && yuvReader == null) {
                 previewRunning = false;
+                torchOn = false;
                 return false;
             }
+            // Legacy restoreTorchIfSelected ile aynı: vizör başlarken TORCH
+            // seçiliyse (ve destekleniyorsa) geri açılır.
+            torchOn = flashMode == FlashMode.TORCH && isTorchSupported();
             try {
                 CaptureRequest request = buildPreviewRequest(dev);
                 currentSession.setRepeatingRequest(request, null, bgHandler);
@@ -777,6 +797,7 @@ final class Camera2Controller implements CameraController {
                 Log.w(TAG, "Vizör başlatılamadı", e);
                 repeatingActive = false;
                 previewRunning = false;
+                torchOn = false;
                 return false;
             }
         }
@@ -795,6 +816,7 @@ final class Camera2Controller implements CameraController {
                 Log.w(TAG, "Tekrarlı istek tazelenemedi", e);
                 repeatingActive = false;
                 previewRunning = false;
+                torchOn = false;
             }
         }
     }
@@ -807,16 +829,17 @@ final class Camera2Controller implements CameraController {
         if (previewSurface != null) builder.addTarget(previewSurface);
         ImageReader currentYuvReader = yuvReader;
         if (currentYuvReader != null) builder.addTarget(currentYuvReader.getSurface());
-        applyCommonRequestSettings(builder, false);
+        applyCommonRequestSettings(builder, false, flashMode);
         return builder.build();
     }
 
-    private CaptureRequest buildStillRequest(CameraDevice dev, ImageReader targetReader)
+    private CaptureRequest buildStillRequest(CameraDevice dev, ImageReader targetReader,
+                                             FlashMode effectiveFlashMode)
             throws CameraAccessException {
         CaptureRequest.Builder builder = dev.createCaptureRequest(
                 CameraDevice.TEMPLATE_STILL_CAPTURE);
         builder.addTarget(targetReader.getSurface());
-        applyCommonRequestSettings(builder, true);
+        applyCommonRequestSettings(builder, true, effectiveFlashMode);
         int quality = jpegQuality;
         if (quality < 1) quality = 1;
         if (quality > 100) quality = 100;
@@ -828,16 +851,26 @@ final class Camera2Controller implements CameraController {
         return builder.build();
     }
 
-    private void applyCommonRequestSettings(CaptureRequest.Builder builder, boolean still) {
+    private void applyCommonRequestSettings(CaptureRequest.Builder builder, boolean still,
+                                            FlashMode effectiveFlashMode) {
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
         if (afModeToUse >= 0) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, afModeToUse);
         }
-        FlashMode mode = flashMode;
+        FlashMode mode = effectiveFlashMode != null ? effectiveFlashMode : flashMode;
         if (!still) {
-            // Önizlemede flaş yakılmaz; metering/çekim flaşı çekim isteğinde.
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
-            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+            if (mode == FlashMode.TORCH && torchOn && isTorchSupported()) {
+                // El feneri: önizlemede sürekli yanar; AE precapture yok.
+                builder.set(CaptureRequest.CONTROL_AE_MODE,
+                        CaptureRequest.CONTROL_AE_MODE_ON);
+                builder.set(CaptureRequest.FLASH_MODE,
+                        CaptureRequest.FLASH_MODE_TORCH);
+            } else {
+                // Diğer modlarda önizlemede flaş yakılmaz.
+                builder.set(CaptureRequest.CONTROL_AE_MODE,
+                        CaptureRequest.CONTROL_AE_MODE_ON);
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+            }
         } else if (mode == FlashMode.AUTO) {
             builder.set(CaptureRequest.CONTROL_AE_MODE,
                     CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
@@ -850,8 +883,14 @@ final class Camera2Controller implements CameraController {
             builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE);
             builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
                     CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
+        } else if (mode == FlashMode.TORCH && isTorchSupported()) {
+            // Still capture'da TORCH kalır; precapture tetiklemesi yapılmaz.
+            builder.set(CaptureRequest.CONTROL_AE_MODE,
+                    CaptureRequest.CONTROL_AE_MODE_ON);
+            builder.set(CaptureRequest.FLASH_MODE,
+                    CaptureRequest.FLASH_MODE_TORCH);
         } else {
-            // OFF ve (bu aşamada desteklenmeyen) TORCH kapalı flaşla çekilir.
+            // OFF veya desteklenmeyen TORCH kapalı flaşla çekilir.
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
             builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
         }
@@ -971,6 +1010,9 @@ final class Camera2Controller implements CameraController {
         if (captureInFlight) return false;
 
         final int shotToken = cameraSession;
+        // Flaş modu çekim anında sabitlenir; still isteği bu anlık görüntüyü kullanır.
+        final FlashMode shotFlashMode = flashMode;
+        final boolean torchShot = shotFlashMode == FlashMode.TORCH && isTorchSupported();
         pendingCaptureToken = shotToken;
         pendingListener = captureListener;
         captureInFlight = true;
@@ -980,6 +1022,7 @@ final class Camera2Controller implements CameraController {
             if (cameraSession != shotToken || device != dev
                     || session != currentSession || jpegReader != currentJpegReader) {
                 clearPendingCapture(shotToken);
+                turnOffTorchForToken(shotToken);
                 return false;
             }
             try {
@@ -991,8 +1034,12 @@ final class Camera2Controller implements CameraController {
                         repeatingActive = false;
                     }
                     previewRunning = false;
+                    // Tekrarlı istek durdu; TORCH bu arada fiziksel olarak söner.
+                    // Still isteği aşağıda TORCH'u yeniden uygular.
+                    torchOn = false;
                 }
-                CaptureRequest request = buildStillRequest(dev, currentJpegReader);
+                CaptureRequest request = buildStillRequest(dev, currentJpegReader,
+                        shotFlashMode);
                 final int callbackToken = shotToken;
                 CameraCaptureSession.CaptureCallback callback =
                         new CameraCaptureSession.CaptureCallback() {
@@ -1015,7 +1062,10 @@ final class Camera2Controller implements CameraController {
                             }
                         };
                 int sequence = currentSession.capture(request, callback, bgHandler);
-                if (sequence >= 0) return true;
+                if (sequence >= 0) {
+                    torchOn = torchShot;
+                    return true;
+                }
                 Log.w(TAG, "capture() negatif sıra döndü: " + sequence);
             } catch (Exception e) {
                 Log.w(TAG, "Çekim başlatılamadı (deneme " + (attempt + 1) + ")", e);
@@ -1026,6 +1076,7 @@ final class Camera2Controller implements CameraController {
             }
         }
         clearPendingCapture(shotToken);
+        turnOffTorchForToken(shotToken);
         return false;
     }
 
@@ -1045,15 +1096,22 @@ final class Camera2Controller implements CameraController {
                 if (jpeg == null || jpeg.length == 0) {
                     clearPendingCapture(token);
                     captureListener.onCaptureFailed(token);
+                    // Legacy JPEG finally sırası: bildir -> TORCH'u söndür ->
+                    // vizörü yeniden başlat (seçiliyse geri açılır).
+                    turnOffTorchForToken(token);
                     startPreviewInternal();
                     return;
                 }
                 neutralizeJpegOrientation(jpeg);
                 clearPendingCapture(token);
                 captureListener.onJpegCaptured(jpeg, token);
+                turnOffTorchForToken(token);
                 startPreviewInternal();
             } catch (Exception e) {
                 Log.w(TAG, "JPEG görüntüsü işlenemedi", e);
+                // Bekleyen çekim varsa watchdog failCapture ile kapatır;
+                // burada yalnızca fiziksel durumu aynı oturumda söndür.
+                if (captureInFlight) turnOffTorchForToken(pendingCaptureToken);
             } finally {
                 closeImageQuietly(image);
             }
@@ -1075,7 +1133,40 @@ final class Camera2Controller implements CameraController {
         Listener captureListener = pendingListener;
         clearPendingCapture(token);
         if (captureListener != null) captureListener.onCaptureFailed(token);
+        turnOffTorchForToken(token);
         startPreviewInternal();
+    }
+
+    /**
+     * Çekim bitişinde TORCH'u söndürür (Legacy {@code finally} sırası).
+     * Oturum değişmişse yeni oturumun durumuna dokunmaz.
+     */
+    private void turnOffTorchForToken(int token) {
+        if (token != cameraSession) return;
+        torchOn = false;
+    }
+
+    /**
+     * TORCH destekleniyor mu? Flaş ünitesi var ve AE {@code ON} modu
+     * listeleniyorsa (veya AE listesi okunamıyorsa mevcut AUTO/ON
+     * iyimserliğiyle) true. Karakteristikler yoksa/okunamazsa false.
+     */
+    private boolean isTorchSupported() {
+        CameraCharacteristics chars = currentCharacteristics;
+        if (chars == null) return false;
+        try {
+            Boolean available = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            if (available == null || !available) return false;
+            int[] aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES);
+            if (aeModes == null) return true;
+            for (int aeMode : aeModes) {
+                if (aeMode == CaptureRequest.CONTROL_AE_MODE_ON) return true;
+            }
+            return false;
+        } catch (Exception e) {
+            Log.w(TAG, "TORCH yeteneği okunamadı", e);
+            return false;
+        }
     }
 
     private void clearPendingCapture(int token) {
@@ -1227,13 +1318,23 @@ final class Camera2Controller implements CameraController {
     public boolean setFlash(FlashMode mode) {
         if (mode == null) return false;
         flashMode = mode;
-        if (device == null) return false;
-        if (mode == FlashMode.TORCH) {
-            // Bu aşamada TORCH yok; önizleme isteği kapalı flaşla tazelenir
-            // ve UI'ya uygulanamadığı bildirilir (çip zaten pasif).
-            refreshRepeatingIfActive();
+        if (device == null) {
+            torchOn = false;
             return false;
         }
+        if (mode == FlashMode.TORCH) {
+            if (!isTorchSupported()) {
+                torchOn = false;
+                refreshRepeatingIfActive();
+                return false;
+            }
+            // Tekrarlı önizleme isteği AE_ON + FLASH_MODE_TORCH ile tazelenir;
+            // vizör çalışmıyorsa startPreviewInternal() açar.
+            torchOn = true;
+            refreshRepeatingIfActive();
+            return true;
+        }
+        torchOn = false;
         refreshRepeatingIfActive();
         return true;
     }
@@ -1250,19 +1351,23 @@ final class Camera2Controller implements CameraController {
             List<FlashMode> out = new ArrayList<>();
             boolean hasAutoFlash = false;
             boolean hasAlwaysFlash = false;
+            boolean hasAeOn = false;
             if (aeModes != null) {
                 for (int aeMode : aeModes) {
                     if (aeMode == CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH) {
                         hasAutoFlash = true;
                     } else if (aeMode == CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH) {
                         hasAlwaysFlash = true;
+                    } else if (aeMode == CaptureRequest.CONTROL_AE_MODE_ON) {
+                        hasAeOn = true;
                     }
                 }
             }
             if (hasAutoFlash || aeModes == null) out.add(FlashMode.AUTO);
             if (hasAlwaysFlash || aeModes == null) out.add(FlashMode.ON);
             out.add(FlashMode.OFF);
-            // TORCH bilinçli olarak eklenmez (Aşama 1).
+            // TORCH, FLASH_MODE_TORCH'un geçerli olduğu AE_ON ile çalışır.
+            if (hasAeOn || aeModes == null) out.add(FlashMode.TORCH);
             return out;
         } catch (Exception e) {
             Log.w(TAG, "Flaş yetenekleri okunamadı", e);
