@@ -656,7 +656,7 @@ public class MainActivity extends Activity {
     private void loadCatalog() {
         new Thread(() -> {
             try {
-                final FilmLibrary lib = FilmLibrary.load(getApplicationContext());
+                final FilmLibrary lib = FilmLibrary.getShared(getApplicationContext());
                 runOnUiThread(() -> {
                     library = lib;
                     recipe = findDefaultFilm(lib);

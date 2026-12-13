@@ -6,6 +6,8 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -51,12 +53,6 @@ public class FilmPickerActivity extends Activity {
     public static final String EXTRA_CURRENT_NAME = "current_film_name";
     public static final String EXTRA_CURRENT_SOURCE = "current_film_source";
 
-    /** Aile bit maskeleri; sayaçlar kendi ailesini yok sayarak hesaplanır. */
-    private static final int FAMILY_BRAND = 1;
-    private static final int FAMILY_SOURCE = 1 << 1;
-    private static final int FAMILY_TONE = 1 << 2;
-    private static final int FAMILY_EFFECT = 1 << 3;
-
     private static final String SOURCE_XMP = "XMP";
     private static final String SOURCE_CUBE = "CUBE";
     private static final String SOURCE_USER = "USER";
@@ -64,6 +60,9 @@ public class FilmPickerActivity extends Activity {
     private static final String TONE_MONO = "mono";
     private static final String EFFECT_FILM = "film";
     private static final String EFFECT_CINEMATIC = "cinematic";
+
+    /** Arama yazımında filtrelemeyi bu kadar bekletir (debounce). */
+    private static final long SEARCH_DEBOUNCE_MS = 150L;
 
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -113,6 +112,14 @@ public class FilmPickerActivity extends Activity {
     private LinearLayout brandRow;
     private LinearLayout metaRow;
     private FilmAdapter adapter;
+
+    private final Handler searchHandler = new Handler(Looper.getMainLooper());
+    private final Runnable searchDebounce = () -> {
+        CharSequence text = search != null ? search.getText() : null;
+        query = text == null ? "" : text.toString().trim();
+        queryLower = query.toLowerCase(Locale.ROOT);
+        applyFilters(true);
+    };
 
     private String query = "";
     private String queryLower = "";
@@ -167,6 +174,12 @@ public class FilmPickerActivity extends Activity {
         loadCatalog();
     }
 
+    @Override
+    protected void onDestroy() {
+        searchHandler.removeCallbacks(searchDebounce);
+        super.onDestroy();
+    }
+
     // ------------------------------------------------------------------
     // Katalog
     // ------------------------------------------------------------------
@@ -174,7 +187,7 @@ public class FilmPickerActivity extends Activity {
     private void loadCatalog() {
         new Thread(() -> {
             try {
-                final FilmLibrary lib = FilmLibrary.load(getApplicationContext());
+                final FilmLibrary lib = FilmLibrary.getShared(getApplicationContext());
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     onCatalogLoaded(lib);
@@ -245,9 +258,8 @@ public class FilmPickerActivity extends Activity {
 
             @Override
             public void afterTextChanged(Editable s) {
-                query = s == null ? "" : s.toString().trim();
-                queryLower = query.toLowerCase(Locale.ROOT);
-                applyFilters(true);
+                searchHandler.removeCallbacks(searchDebounce);
+                searchHandler.postDelayed(searchDebounce, SEARCH_DEBOUNCE_MS);
             }
         });
         search.setOnEditorActionListener((v, actionId, event) -> {
@@ -354,18 +366,23 @@ public class FilmPickerActivity extends Activity {
         row.addView(divider, lp);
     }
 
-    private void updateChipCounts() {
-        for (ChipView chip : brandChips) {
-            updateChip(chip, countBrand(chip.key), brandKeys.contains(chip.key));
+    private void updateChipCounts(int[] brandCounts, int[] sourceCounts,
+                                  int[] toneCounts, int[] effectCounts) {
+        for (int i = 0; i < brandChips.size(); i++) {
+            ChipView chip = brandChips.get(i);
+            updateChip(chip, brandCounts[i], brandKeys.contains(chip.key));
         }
-        for (ChipView chip : sourceChips) {
-            updateChip(chip, countSource(chip.key), sourceKeys.contains(chip.key));
+        for (int i = 0; i < sourceChips.size(); i++) {
+            ChipView chip = sourceChips.get(i);
+            updateChip(chip, sourceCounts[i], sourceKeys.contains(chip.key));
         }
-        for (ChipView chip : toneChips) {
-            updateChip(chip, countTone(chip.key), toneKeys.contains(chip.key));
+        for (int i = 0; i < toneChips.size(); i++) {
+            ChipView chip = toneChips.get(i);
+            updateChip(chip, toneCounts[i], toneKeys.contains(chip.key));
         }
-        for (ChipView chip : effectChips) {
-            updateChip(chip, countEffect(chip.key), effectKeys.contains(chip.key));
+        for (int i = 0; i < effectChips.size(); i++) {
+            ChipView chip = effectChips.get(i);
+            updateChip(chip, effectCounts[i], effectKeys.contains(chip.key));
         }
     }
 
@@ -380,46 +397,72 @@ public class FilmPickerActivity extends Activity {
     // Sayaçlar ve filtreleme
     // ------------------------------------------------------------------
 
-    private int countBrand(String token) {
-        int count = 0;
-        for (Item item : items) {
-            if (item.lowerName.contains(token) && matches(item, FAMILY_BRAND)) count++;
-        }
-        return count;
-    }
-
-    private int countSource(String key) {
-        int count = 0;
-        for (Item item : items) {
-            if (key.equals(item.sourceKey) && matches(item, FAMILY_SOURCE)) count++;
-        }
-        return count;
-    }
-
-    private int countTone(String key) {
-        int count = 0;
-        for (Item item : items) {
-            boolean match = TONE_MONO.equals(key) ? item.mono : !item.mono;
-            if (match && matches(item, FAMILY_TONE)) count++;
-        }
-        return count;
-    }
-
-    private int countEffect(String key) {
-        int count = 0;
-        for (Item item : items) {
-            boolean match = EFFECT_CINEMATIC.equals(key) ? item.cinematic : item.filmStyle;
-            if (match && matches(item, FAMILY_EFFECT)) count++;
-        }
-        return count;
-    }
-
     private void applyFilters(boolean resetScroll) {
         if (loading) return;
 
+        // Tek geçiş: her kayıt için dört aile kararı bir kez hesaplanır; liste ve
+        // çip sayaçları (her sayaç kendi ailesini yok sayar) aynı geçişte doldurulur.
+        int selectedBrandMask = 0;
+        for (int i = 0; i < BRAND_CANDIDATES.length; i++) {
+            if (brandKeys.contains(BRAND_CANDIDATES[i].token)) selectedBrandMask |= 1 << i;
+        }
+        int[] brandChipBits = new int[brandChips.size()];
+        for (int i = 0; i < brandChips.size(); i++) {
+            String token = brandChips.get(i).key;
+            for (int c = 0; c < BRAND_CANDIDATES.length; c++) {
+                if (BRAND_CANDIDATES[c].token.equals(token)) {
+                    brandChipBits[i] = 1 << c;
+                    break;
+                }
+            }
+        }
+        int[] brandCounts = new int[brandChips.size()];
+        int[] sourceCounts = new int[sourceChips.size()];
+        int[] toneCounts = new int[toneChips.size()];
+        int[] effectCounts = new int[effectChips.size()];
+
+        boolean brandActive = !brandKeys.isEmpty();
+        boolean sourceActive = !sourceKeys.isEmpty();
+        boolean toneActive = !toneKeys.isEmpty();
+        boolean effectActive = !effectKeys.isEmpty();
+
         visible.clear();
         for (Item item : items) {
-            if (matches(item, 0)) visible.add(item);
+            if (!queryLower.isEmpty() && !item.lowerName.contains(queryLower)) continue;
+
+            boolean brandOk = !brandActive
+                    || (item.brandMask & selectedBrandMask) != 0;
+            boolean sourceOk = !sourceActive || sourceKeys.contains(item.sourceKey);
+            boolean toneOk = !toneActive
+                    || toneKeys.contains(item.mono ? TONE_MONO : TONE_COLOR);
+            boolean effectOk = !effectActive || matchesEffect(item);
+
+            if (brandOk && sourceOk && toneOk && effectOk) visible.add(item);
+
+            if (sourceOk && toneOk && effectOk) {
+                for (int i = 0; i < brandChips.size(); i++) {
+                    if ((item.brandMask & brandChipBits[i]) != 0) brandCounts[i]++;
+                }
+            }
+            if (brandOk && toneOk && effectOk) {
+                for (int i = 0; i < sourceChips.size(); i++) {
+                    if (sourceChips.get(i).key.equals(item.sourceKey)) sourceCounts[i]++;
+                }
+            }
+            if (brandOk && sourceOk && effectOk) {
+                String toneKey = item.mono ? TONE_MONO : TONE_COLOR;
+                for (int i = 0; i < toneChips.size(); i++) {
+                    if (toneChips.get(i).key.equals(toneKey)) toneCounts[i]++;
+                }
+            }
+            if (brandOk && sourceOk && toneOk) {
+                for (int i = 0; i < effectChips.size(); i++) {
+                    ChipView chip = effectChips.get(i);
+                    boolean match = EFFECT_CINEMATIC.equals(chip.key)
+                            ? item.cinematic : item.filmStyle;
+                    if (match) effectCounts[i]++;
+                }
+            }
         }
         adapter.notifyDataSetChanged();
 
@@ -431,7 +474,7 @@ public class FilmPickerActivity extends Activity {
 
         result.setText(getString(R.string.film_picker_results, visible.size(), items.size()));
         reset.setVisibility(hasActiveFilters() ? View.VISIBLE : View.GONE);
-        updateChipCounts();
+        updateChipCounts(brandCounts, sourceCounts, toneCounts, effectCounts);
     }
 
     private void clearFilters() {
@@ -439,13 +482,14 @@ public class FilmPickerActivity extends Activity {
         sourceKeys.clear();
         toneKeys.clear();
         effectKeys.clear();
+        searchHandler.removeCallbacks(searchDebounce);
+        query = "";
+        queryLower = "";
         if (search.getText().length() > 0) {
-            search.setText("");
-        } else {
-            query = "";
-            queryLower = "";
-            applyFilters(true);
+            search.setText(""); // izleyici debounce zamanlar; aşağıda iptal edilir
+            searchHandler.removeCallbacks(searchDebounce);
         }
+        applyFilters(true);
     }
 
     private boolean hasActiveFilters() {
@@ -476,33 +520,10 @@ public class FilmPickerActivity extends Activity {
     }
 
     /**
-     * Filtreleri değerlendirir.
-     *
-     * <p>Aynı aile içindeki seçimler OR'dur: Kodak + Fuji birlikte seçilirse
-     * iki markanın filmleri de listelenir. Farklı aileler AND'dir: Kodak +
-     * XMP birlikte seçilirse yalnızca Kodak'ın XMP kayıtları kalır. Kategori
-     * sayaçları kendi ailesini yok sayarak hesaplanır (skipMask), böylece
-     * seçili bir çip diğer ailelerin daralttığı sonucu doğru sayar.</p>
+     * Efekt ailesi kararı: aynı aile içinde OR (film veya sinematik).
+     * Diğer aile kararları ve sayaç["kendi ailesini yok say"] mantığı
+     * {@link #applyFilters(boolean)} içindeki tek geçişte hesaplanır.
      */
-    private boolean matches(Item item, int skipMask) {
-        if ((skipMask & FAMILY_BRAND) == 0 && !brandKeys.isEmpty()
-                && !matchesBrand(item)) return false;
-        if ((skipMask & FAMILY_SOURCE) == 0 && !sourceKeys.isEmpty()
-                && !sourceKeys.contains(item.sourceKey)) return false;
-        if ((skipMask & FAMILY_TONE) == 0 && !toneKeys.isEmpty()
-                && !toneKeys.contains(item.mono ? TONE_MONO : TONE_COLOR)) return false;
-        if ((skipMask & FAMILY_EFFECT) == 0 && !effectKeys.isEmpty()
-                && !matchesEffect(item)) return false;
-        return queryLower.isEmpty() || item.lowerName.contains(queryLower);
-    }
-
-    private boolean matchesBrand(Item item) {
-        for (String token : brandKeys) {
-            if (item.lowerName.contains(token)) return true;
-        }
-        return false;
-    }
-
     private boolean matchesEffect(Item item) {
         for (String key : effectKeys) {
             if (EFFECT_FILM.equals(key) && item.filmStyle) return true;
@@ -539,11 +560,18 @@ public class FilmPickerActivity extends Activity {
         final boolean mono;
         final boolean cinematic;
         final boolean filmStyle;
+        /** BRAND_CANDIDATES indeksleriyle eşlenen marka belirteç biti maskesi. */
+        final int brandMask;
 
         Item(FilmLibrary.Entry entry) {
             this.entry = entry;
             this.displayName = displayName(entry.name);
             this.lowerName = this.displayName.toLowerCase(Locale.ROOT);
+            int mask = 0;
+            for (int i = 0; i < BRAND_CANDIDATES.length; i++) {
+                if (this.lowerName.contains(BRAND_CANDIDATES[i].token)) mask |= 1 << i;
+            }
+            this.brandMask = mask;
             this.sourceKey = sourceKey(entry);
             this.mono = isMono(entry);
             this.cinematic = isCinematic(entry);

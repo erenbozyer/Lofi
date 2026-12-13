@@ -13,7 +13,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Varlık klasöründeki 451 XMP preset'i ve 64 .cube LUT'u listeler. */
 public final class FilmLibrary {
@@ -43,8 +45,74 @@ public final class FilmLibrary {
 
     private FilmLibrary(AssetManager assets) { this.assets = assets; }
 
+    /** Süreç içi tekil katalog; {@link #getShared(Context)} ile doldurulur. */
+    private static volatile FilmLibrary shared;
+    /** {@link #getParsedLut(Entry)} için son yüklenen kataloğun varlık yöneticisi. */
+    private static volatile AssetManager sharedAssets;
+    /** name+source anahtarlı, bir kez ayrıştırılmış LUT'lar. Yalnızca PARSED_LUTS kilidiyle erişilir. */
+    private static final Map<String, Lut3D> PARSED_LUTS = new HashMap<>();
+
+    /**
+     * Katalogu süreç içinde bir kez ayrıştırır; sonrakiler aynı örneği döner.
+     * Çağıranlar ağır işi iş parçacığı dışında (arka planda) yapmalıdır.
+     */
+    public static FilmLibrary getShared(Context context) throws Exception {
+        FilmLibrary s = shared;
+        if (s != null) return s;
+        synchronized (FilmLibrary.class) {
+            if (shared == null) {
+                shared = load(context.getApplicationContext());
+            }
+            return shared;
+        }
+    }
+
+    /**
+     * Kaydı bir kez ayrıştırıp {@code name+source} anahtarıyla önbellekler.
+     * LUT olmayan kayıtlar için {@code null} döner; okuma/ayrıştırma hataları
+     * {@link Lut3D#parse(byte[])} ve {@link #readLut(Entry)} ile aynı şekilde iletilir.
+     */
+    public static Lut3D getParsedLut(Entry entry) throws IOException {
+        if (entry == null || !entry.isLut()) return null;
+        String key = entry.name + '\0' + entry.source;
+        synchronized (PARSED_LUTS) {
+            Lut3D hit = PARSED_LUTS.get(key);
+            if (hit != null) return hit;
+            Lut3D parsed;
+            FilmLibrary lib = shared;
+            if (lib != null) {
+                parsed = Lut3D.parse(lib.readLut(entry));
+            } else if (entry.lutFile != null) {
+                FileInputStream in = new FileInputStream(entry.lutFile);
+                try {
+                    parsed = Lut3D.parse(readAll(in));
+                } finally {
+                    in.close();
+                }
+            } else if (sharedAssets != null) {
+                parsed = Lut3D.parse(readAssetBytes(sharedAssets, entry.lutAsset));
+            } else {
+                throw new IOException("Film kataloğu yüklenmedi");
+            }
+            PARSED_LUTS.put(key, parsed);
+            return parsed;
+        }
+    }
+
+    /** Tekil kataloğu ve ayrıştırılmış LUT önbelleğini temizler. */
+    public static void invalidateCache() {
+        synchronized (PARSED_LUTS) {
+            PARSED_LUTS.clear();
+        }
+        synchronized (FilmLibrary.class) {
+            shared = null;
+            sharedAssets = null;
+        }
+    }
+
     public static FilmLibrary load(Context context) throws Exception {
         FilmLibrary lib = new FilmLibrary(context.getAssets());
+        sharedAssets = lib.assets;
 
         // 451 XMP -> JSON (MIT: peva3/EmulsionPresets)
         String presetJson = readAsset(lib.assets, "presets/film_presets.json");

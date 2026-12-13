@@ -79,6 +79,11 @@ import java.util.concurrent.atomic.AtomicReference;
  *       {@code raw_capture=true} iken still oturumuna ek {@code RAW_SENSOR}
  *       okuyucu eklenir; JPEG hattı aynen gider, DNG ayrı iş parçacığında
  *       yazılır. Herhangi bir RAW hatası sessizce atlanır.</li>
+ *   <li>{@code lofi-camera2} HandlerThread tembel açılır. Lens değişimi gibi
+ *       geçici yeniden açılışlar thread'i yeniden kullanır; nihai
+ *       {@code release()}/{@code close()} oturum ve cihaz kapatıldıktan sonra
+ *       thread'i {@code quitSafely()} ile kapatır (bkz.
+ *       {@code releaseInternal(boolean)}).</li>
  * </ul>
  *
  * <p>Cihaz testi olmadan özellikle vizör dönüşü, takaslı yüzey boyutu ve
@@ -100,8 +105,8 @@ final class Camera2Controller implements CameraController {
     private final Context context;
     private final Object sessionLock = new Object();
 
-    private HandlerThread bgThread;
-    private Handler bgHandler;
+    private volatile HandlerThread bgThread;
+    private volatile Handler bgHandler;
 
     private volatile CameraDevice device;
     private volatile CameraCaptureSession session;
@@ -226,6 +231,26 @@ final class Camera2Controller implements CameraController {
 
     @Override
     public void release() {
+        // Nihai kapanış: MainActivity bu denetleyiciyi API geçişinde /
+        // Legacy fallback'te bırakıp atar ya da onPause/onDestroy'da kapatır.
+        // Oturum/cihaz kapatıldıktan sonra arka plan thread'i de kapatılır;
+        // aynı örnek open() ile yeniden açılırsa ensureBgHandler() tembel
+        // olarak yeni thread kurar (biriken idle thread kalmaz).
+        releaseInternal(true);
+    }
+
+    /**
+     * Oturum/cihaz teardown'ı; nihai ve geçici kapanışı ayırır.
+     *
+     * @param shutdownThread true ise teardown sonunda HandlerThread
+     *                       {@code quitSafely()} edilir. Yalnızca nihai
+     *                       {@link #release()} çağrısı true verir; lens
+     *                       değişimi ve kırık açılış temizliği (yeniden
+     *                       deneme / terk edilmiş açılış geri çağrısının
+     *                       drenajı için) thread'i canlı bırakıp yeniden
+     *                       kullanır, her geçişte yeni thread açmaz.
+     */
+    private void releaseInternal(boolean shutdownThread) {
         // Oturum numarasını önce artır; eski geri çağrılar yeni oturuma
         // ait görünmesin (legacy ile aynı sıra).
         cameraSession++;
@@ -252,7 +277,12 @@ final class Camera2Controller implements CameraController {
         maxZoomRatioValue = 1f;
         afModeToUse = -1;
         // holder/listener bilinçli olarak korunur: selectLens() legacy gibi
-        // release() sonrası aynı değerlerle yeniden açar.
+        // teardown sonrası aynı değerlerle yeniden açar; onPause sonrası
+        // aynı örnek open() ile yeniden açılınca da geçerlidir.
+        // Thread kapatma en sonda: watchdog/burst geri çağrıları yukarıda
+        // söküldü, oturum/cihaz kapatıldı; quitSafely() kuyruktaki mevcut
+        // geri çağrıları drenaj edip thread'i bitirir.
+        if (shutdownThread) shutdownBgThread();
     }
 
     @Override
@@ -368,29 +398,11 @@ final class Camera2Controller implements CameraController {
     }
 
     private void releaseBrokenCamera() {
-        cameraSession++;
-        previewRunning = false;
-        repeatingActive = false;
-        captureInFlight = false;
-        torchOn = false;
-        pendingListener = null;
-        removeWatchdog();
-        clearBurstState();
-        closeSessionAndReaders();
-        CameraDevice dev;
-        synchronized (sessionLock) {
-            dev = device;
-            device = null;
-        }
-        if (dev != null) {
-            try { dev.close(); } catch (Exception ignored) { }
-        }
-        currentCharacteristics = null;
-        currentCameraIdString = null;
-        currentPictureSize = null;
-        currentPreviewSize = null;
-        maxZoomRatioValue = 1f;
-        afModeToUse = -1;
+        // Geçici temizlik: thread kapatılmaz. Açılış zaman aşımında terk
+        // edilmiş onOpened geri çağrısı bu thread'de gelip cihazı kapatmalı
+        // ve aynı örnek yeniden açılmayı deneyebilir. Nihai atma yolu
+        // (fallback/API geçişi/onDestroy) public release() ile kapatır.
+        releaseInternal(false);
     }
 
     private void cacheCharacteristics(CameraCharacteristics chars) {
@@ -503,7 +515,10 @@ final class Camera2Controller implements CameraController {
     public boolean selectLens(int lensId) {
         if (lensId == currentLensId && device != null) return true;
         selectedLensId = lensId;
-        release();
+        // Geçici yeniden açılış: nihai release() değil; thread yeniden
+        // kullanılır, her lens geçişinde yeni thread açılıp eskisi
+        // quitSafely yarışına girmez.
+        releaseInternal(false);
         zoomRatio = 1f;
         return openInternal();
     }
@@ -2291,12 +2306,35 @@ final class Camera2Controller implements CameraController {
 
     private Handler ensureBgHandler() {
         synchronized (this) {
+            // shutdownBgThread() alanları null'ladığı için, quitSafely()
+            // sonrası thread henüz ölmeden yeniden açılsa bile ölen
+            // looper yeniden kullanılmaz; taze thread kurulur.
             if (bgThread == null || !bgThread.isAlive()) {
                 bgThread = new HandlerThread("lofi-camera2");
                 bgThread.start();
                 bgHandler = new Handler(bgThread.getLooper());
             }
             return bgHandler;
+        }
+    }
+
+    /**
+     * Arka plan thread'ini nihai kapanışta kapatır. Alanlar önce (kilit
+     * altında) null'lanır ki sonradan gelen işler kapatılmış thread'e
+     * {@code Handler.post} yapmasın; {@code quitSafely()} kuyruktaki
+     * mevcut geri çağrıları drenaj edip thread'i bitirir. İdempotenttir:
+     * thread hiç açılmadıysa veya zaten kapatıldıysa no-op. Join yok;
+     * UI thread'ini bloklamaz, geri çağrı thread'iyle kilitlenmez.
+     */
+    private void shutdownBgThread() {
+        HandlerThread threadToQuit;
+        synchronized (this) {
+            threadToQuit = bgThread;
+            bgThread = null;
+            bgHandler = null;
+        }
+        if (threadToQuit != null) {
+            try { threadToQuit.quitSafely(); } catch (Exception ignored) { }
         }
     }
 

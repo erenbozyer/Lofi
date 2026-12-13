@@ -18,17 +18,19 @@ import java.util.concurrent.Executors;
 
 /**
  * Arkaplan efekt hattı.
- * WakeLock'lu "lab" thread'i, CPU sayısına göre 2-6 parçalı ExecutorService
- * havuzu, 64 satırlık bantlar, CountDownLatch.
+ * WakeLock'lu "lab" thread'i, CPU sayısına göre (en fazla 8) parçalı
+ * ExecutorService havuzu, 64 satırlık bantlar, CountDownLatch.
  *
  * <p>Bantlar bitmap'ten bir kez okunur, dizi içinde yerinde işlenir ve
- * tekrar bitmap'e yazılır; satır başına kopyalama yapılmaz.</p>
+ * tekrar bitmap'e yazılır; satır başına kopyalama yapılmaz. Kaynak mutable
+ * ise bantlar kaynağa geri yazılır (ikinci büyük ARGB ayrılmaz); immutable
+ * kaynakta ayrı çıkış bitmap'i kullanılır.</p>
  */
 public final class Developer {
 
     private static final String TAG = "LofiDeveloper";
     private static final int BAND = 64;
-    private static final int PARTS = Math.max(2, Math.min(6,
+    private static final int PARTS = Math.max(2, Math.min(8,
             Runtime.getRuntime().availableProcessors()));
 
     public interface Listener {
@@ -89,7 +91,10 @@ public final class Developer {
 
             FilmEngine engine = new FilmEngine(stock, seed, w, h, thumb, tw, th);
             if (lut != null) engine.setLut3D(lut);
-            Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            // Mutable kaynakta bantlar kaynağa geri yazılır; ikinci büyük
+            // ARGB ayrılmaz. Immutable kaynakta ayrı çıkış bitmap'i fallback'i.
+            Bitmap out = src.isMutable() ? src
+                    : Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
 
             // Kazançlar 256'lık kanal tablosuna çevrilir: piksel başına float
             // çarpma yerine üç tamsayı lookup yapılır.
@@ -97,9 +102,11 @@ public final class Developer {
             final boolean wbIdentity = WhiteBalance.isIdentity(gains);
 
             // 64 satırlık bantlar, PARTS parçaya bölünüp paralel işlenir.
+            // Bant dizisi döngü dışında bir kez ayrılır; son bantta rows
+            // parametresi gerçek satır sayısıyla sınırlanır.
+            final int[] band = new int[w * BAND];
             for (int y = 0; y < h; y += BAND) {
                 int rows = Math.min(BAND, h - y);
-                int[] band = new int[w * rows];
                 src.getPixels(band, 0, w, 0, y, w, rows);
                 if (!wbIdentity) WhiteBalance.applyLut(band, 0, w * rows, wbLut);
 

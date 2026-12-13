@@ -304,42 +304,55 @@ public final class FilmEngine {
         }
         boxBlur(midLuma, mw, mh, Math.max(1, Math.round(Math.max(mw, mh) * 0.0025f)), 2);
 
-        // Halation / bloom haritaları (yarım çözünürlük)
+        // Halation / bloom haritaları (yarım çözünürlük). Etkisiz etki üretilmez:
+        // halMap yalnızca halation, bloom kanalları yalnızca bloom istenirse kurulur.
         gw = Math.max(1, tw / 2);
         gh = Math.max(1, th / 2);
-        halMap = new float[gw * gh];
-        bloomR = new float[gw * gh];
-        bloomG = new float[gw * gh];
-        bloomB = new float[gw * gh];
-        for (int gy = 0; gy < gh; gy++) {
-            for (int gx = 0; gx < gw; gx++) {
-                float r = 0, g = 0, b = 0;
-                for (int dy = 0; dy < 2; dy++) {
-                    for (int dx = 0; dx < 2; dx++) {
-                        int sx = Math.min(tw - 1, gx * 2 + dx);
-                        int sy = Math.min(th - 1, gy * 2 + dy);
-                        int p = thumb[sy * tw + sx];
-                        r += S2L[(p >> 16) & 255];
-                        g += S2L[(p >> 8) & 255];
-                        b += S2L[p & 255];
+        boolean needHal = halAmt != 0f;
+        boolean needBloom = bloomAmt != 0f;
+        halMap = needHal ? new float[gw * gh] : null;
+        bloomR = needBloom ? new float[gw * gh] : null;
+        bloomG = needBloom ? new float[gw * gh] : null;
+        bloomB = needBloom ? new float[gw * gh] : null;
+        if (needHal || needBloom) {
+            for (int gy = 0; gy < gh; gy++) {
+                for (int gx = 0; gx < gw; gx++) {
+                    float r = 0, g = 0, b = 0;
+                    for (int dy = 0; dy < 2; dy++) {
+                        for (int dx = 0; dx < 2; dx++) {
+                            int sx = Math.min(tw - 1, gx * 2 + dx);
+                            int sy = Math.min(th - 1, gy * 2 + dy);
+                            int p = thumb[sy * tw + sx];
+                            r += S2L[(p >> 16) & 255];
+                            g += S2L[(p >> 8) & 255];
+                            b += S2L[p & 255];
+                        }
+                    }
+                    r /= 4f; g /= 4f; b /= 4f;
+                    int idx = gy * gw + gx;
+                    float yLin = linToSrgb(luma(r, g, b));
+                    if (needHal) {
+                        halMap[idx] = Noise.smoothstep(0.72f, 1f, yLin);
+                    }
+                    if (needBloom) {
+                        float bloomGate = Noise.smoothstep(0.58f, 1f, yLin);
+                        bloomR[idx] = linToSrgb(r) * bloomGate;
+                        bloomG[idx] = linToSrgb(g) * bloomGate;
+                        bloomB[idx] = linToSrgb(b) * bloomGate;
                     }
                 }
-                r /= 4f; g /= 4f; b /= 4f;
-                int idx = gy * gw + gx;
-                float yLin = linToSrgb(luma(r, g, b));
-                halMap[idx] = Noise.smoothstep(0.72f, 1f, yLin);
-                float bloomGate = Noise.smoothstep(0.58f, 1f, yLin);
-                bloomR[idx] = linToSrgb(r) * bloomGate;
-                bloomG[idx] = linToSrgb(g) * bloomGate;
-                bloomB[idx] = linToSrgb(b) * bloomGate;
             }
         }
         int maxSide = Math.max(gw, gh);
-        boxBlur(halMap, gw, gh, Math.max(1, Math.round(0.012f * maxSide)), 3);
-        int bloomRadius = Math.max(1, Math.round(0.035f * maxSide));
-        boxBlur(bloomR, gw, gh, bloomRadius, 3);
-        boxBlur(bloomG, gw, gh, bloomRadius, 3);
-        boxBlur(bloomB, gw, gh, bloomRadius, 3);
+        if (needHal) {
+            boxBlur(halMap, gw, gh, Math.max(1, Math.round(0.012f * maxSide)), 3);
+        }
+        if (needBloom) {
+            int bloomRadius = Math.max(1, Math.round(0.035f * maxSide));
+            boxBlur(bloomR, gw, gh, bloomRadius, 3);
+            boxBlur(bloomG, gw, gh, bloomRadius, 3);
+            boxBlur(bloomB, gw, gh, bloomRadius, 3);
+        }
 
         // Bilinear koordinatları: x ekseni kurulumda, y ekseni satır başında hazırlanır.
         midX0 = new int[w];
@@ -353,16 +366,23 @@ public final class FilmEngine {
             midX1[x] = Math.min(i + 1, mw - 1);
             midFx[x] = p - i;
         }
-        mapX0 = new int[w];
-        mapX1 = new int[w];
-        mapFx = new float[w];
-        for (int x = 0; x < w; x++) {
-            float p = gw * ((x + 0.5f) / w) - 0.5f;
-            if (p < 0f) p = 0f; else if (p > gw - 1) p = gw - 1;
-            int i = (int) p;
-            mapX0[x] = i;
-            mapX1[x] = Math.min(i + 1, gw - 1);
-            mapFx[x] = p - i;
+        // Harita x koordinatları yalnızca halation veya bloom kullanılıyorsa üretilir.
+        if (needHal || needBloom) {
+            mapX0 = new int[w];
+            mapX1 = new int[w];
+            mapFx = new float[w];
+            for (int x = 0; x < w; x++) {
+                float p = gw * ((x + 0.5f) / w) - 0.5f;
+                if (p < 0f) p = 0f; else if (p > gw - 1) p = gw - 1;
+                int i = (int) p;
+                mapX0[x] = i;
+                mapX1[x] = Math.min(i + 1, gw - 1);
+                mapFx[x] = p - i;
+            }
+        } else {
+            mapX0 = null;
+            mapX1 = null;
+            mapFx = null;
         }
 
         // Vignette eğrisi: pow(d, 1.3) piksel başına hesaplanmaz.
@@ -547,7 +567,7 @@ public final class FilmEngine {
 
             // İsteğe bağlı 3B LUT (renk dönüşümü)
             if (doLut) {
-                l3.sample(clamp01(r), clamp01(g), clamp01(b), lutOut);
+                l3.sample(r, g, b, lutOut);
                 r = lutOut[0];
                 g = lutOut[1];
                 b = lutOut[2];

@@ -44,14 +44,6 @@ public final class ShotProcessor {
     private static final String KIND_ORIG = "ORIG";
     private static final String KIND_LOFI = "LOFI";
 
-    /**
-     * Son çözülen LUT. Aynı film arka arkaya çekildiğinde .cube dosyası
-     * her karede yeniden okunup ayrıştırılmaz.
-     */
-    private static final Object LUT_LOCK = new Object();
-    private static String cachedLutKey;
-    private static Lut3D cachedLut;
-
     public interface Listener {
         void onSaved(boolean ok, String message);
     }
@@ -127,13 +119,21 @@ public final class ShotProcessor {
         final String suffix = Long.toHexString(effectiveSeed);
 
         // 1) JPEG'i TEK kez çöz. Aynı bitmap hem ORIG hem LOFI için kullanılır.
-        Bitmap decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+        //    inMutable: denoise ve geliştirme yerinde çalışsın, ~48 MB kopya
+        //    oluşmasın. Bazı HAL'ler mutable döndürmezse OriginalDenoiser
+        //    içindeki kopya fallback'i devreye girer.
+        BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+        decodeOpts.inMutable = true;
+        Bitmap decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, decodeOpts);
         Bitmap bitmap = decoded;
 
         File originals = ensureDir(new File(ctx.getFilesDir(), "originals"));
         File origFile = new File(originals, "orig_" + now + "_" + suffix + ".jpg");
         Bitmap developed = null;
         File effectFile = null;
+        // Kaynak EXIF çekim başına bir kez okunur; ORIG ve LOFI'ye aynı
+        // anlık görüntü uygulanır (iki kaynak parse'ı kalkar).
+        ExifWriter.ExifSnapshot exif = null;
 
         // Yayını başarısız olan geçici dosya kuyruğa alınır ve silinmez.
         boolean keepOrig = false;
@@ -161,7 +161,8 @@ public final class ShotProcessor {
                 writeBitmapJpeg(origFile, bitmap, origJpegQuality(bitmap));
                 // Yeniden kodlama EXIF'i düşürür; yayınlanmadan önce kaynak
                 // baytlardan geri kopyala. Başarısızsa sessizce devam edilir.
-                ExifWriter.copyFrom(jpeg, origFile);
+                exif = ExifWriter.read(jpeg, originals);
+                ExifWriter.apply(exif, origFile);
             } else {
                 writeBytes(origFile, jpeg);
             }
@@ -186,7 +187,7 @@ public final class ShotProcessor {
             Lut3D lut = null;
             if (recipe.isLut()) {
                 if (lib == null) throw new IllegalStateException("Film kataloğu yok");
-                lut = obtainLut(lib, recipe);
+                lut = lib.getParsedLut(recipe);
                 stock = FilmStock.NEUTRAL;
             } else {
                 stock = recipe.stock != null ? recipe.stock : FilmStock.NEUTRAL;
@@ -196,6 +197,13 @@ public final class ShotProcessor {
             developed = Developer.developSync(ctx, bitmap, stock, effectiveSeed, lut);
             if (developed == null) {
                 throw new IllegalStateException("Efekt uygulanamadı");
+            }
+            // Çıkış girdiden ayrı bitmap ise kaynak artık gerekmez (ORIG
+            // yazıldı): sıkıştırmadan önce erken bırak, iki büyük ARGB
+            // aynı anda kalmasın. Yerinde geliştirmede bitmap gerekli.
+            if (developed != bitmap) {
+                bitmap.recycle();
+                bitmap = null;
             }
 
             // 6) Geçici JPEG'e sıkıştır ve galeriye yayınla.
@@ -209,7 +217,7 @@ public final class ShotProcessor {
             }
 
             // Efektli kare de aynı kaynak EXIF'ini taşısın (yayın öncesi, sessiz).
-            ExifWriter.copyFrom(jpeg, effectFile);
+            ExifWriter.apply(exif, effectFile);
 
             Uri effUri = GalleryPublisher.publish(ctx, effectFile,
                     "LOFI_" + now + "_" + suffix + ".jpg");
@@ -224,36 +232,12 @@ public final class ShotProcessor {
             }
         } finally {
             if (developed != null) developed.recycle();
-            if (bitmap != null) bitmap.recycle();
+            if (bitmap != null && bitmap != developed) bitmap.recycle();
             if (!keepOrig) deleteQuietly(origFile);
             if (!keepEffect && effectFile != null) deleteQuietly(effectFile);
         }
 
         return "Orijinal + efekt galeriye kaydedildi";
-    }
-
-    /**
-     * LUT'u tek sefer çözer ve son seçilen film için bellekte tutar.
-     * Aynı filmle art arda çekimde dosya okuma/ayrıştırma tekrarlanmaz.
-     */
-    private static Lut3D obtainLut(FilmLibrary lib, FilmLibrary.Entry recipe) throws Exception {
-        String key = recipe.lutFile != null
-                ? recipe.lutFile.getAbsolutePath()
-                : recipe.lutAsset;
-        if (key != null) {
-            synchronized (LUT_LOCK) {
-                if (cachedLut != null && key.equals(cachedLutKey)) return cachedLut;
-            }
-        }
-
-        Lut3D parsed = Lut3D.parse(lib.readLut(recipe));
-        if (key != null) {
-            synchronized (LUT_LOCK) {
-                cachedLutKey = key;
-                cachedLut = parsed;
-            }
-        }
-        return parsed;
     }
 
     private static File ensureDir(File dir) throws Exception {

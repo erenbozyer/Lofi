@@ -44,6 +44,14 @@ public final class PublishQueue {
     /** Kuyruk dosyasının okuma/yazma kilidi. */
     private static final Object LOCK = new Object();
 
+    /**
+     * Bellekte tutulan kuyruk listesi ({@link #LOCK} ile korunur). Diskten
+     * bir kez yüklenir; böylece replay sırasında kayıt başına JSON okunmaz.
+     * Kalıcılık yalnızca {@link #saveLocked} ile sağlanır (attempt sayacı
+     * publish öncesi yine yazılır).
+     */
+    private static List<Entry> cachedEntries;
+
     /** Aynı anda yalnızca bir yeniden oynatma çalışır. */
     private static final AtomicBoolean REPLAYING = new AtomicBoolean(false);
 
@@ -190,8 +198,18 @@ public final class PublishQueue {
         return new File(ctx.getFilesDir(), QUEUE_FILE);
     }
 
-    /** Kuyruğu okur; bozuk/eksik dosyada boş liste döner. Kilit çağıranda olmalı. */
+    /**
+     * Bellekteki kuyruk listesini döner; ilk çağrıda diskten yükler.
+     * Çağıranlar aynı listeyi {@link #LOCK} altında değiştirir.
+     * Kilit çağıranda olmalı.
+     */
     private static List<Entry> loadLocked(Context ctx) {
+        if (cachedEntries == null) cachedEntries = readDiskLocked(ctx);
+        return cachedEntries;
+    }
+
+    /** Kuyruk dosyasını okur; bozuk/eksik dosyada boş liste döner. Kilit çağıranda olmalı. */
+    private static List<Entry> readDiskLocked(Context ctx) {
         List<Entry> entries = new ArrayList<>();
         File file = queueFile(ctx);
         if (!file.isFile() || file.length() <= 0L) return entries;

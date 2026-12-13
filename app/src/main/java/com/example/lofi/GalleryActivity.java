@@ -145,9 +145,6 @@ public class GalleryActivity extends Activity {
     private SimpleDateFormat monthClock;
     private SimpleDateFormat yearClock;
     private SimpleDateFormat viewerStamp;
-    private SimpleDateFormat railDay;
-    private SimpleDateFormat railMonth;
-    private SimpleDateFormat railYear;
 
     private ValueAnimator gridTransition;
     private ValueAnimator filterAnimator;
@@ -191,7 +188,6 @@ public class GalleryActivity extends Activity {
         filterLabels[FILTER_ALL] = findViewById(R.id.gallery_filter_all);
         filterLabels[FILTER_FILM] = findViewById(R.id.gallery_filter_film);
 
-        initFormatters();
         initCaches();
         io = Executors.newFixedThreadPool(
                 Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())));
@@ -214,7 +210,7 @@ public class GalleryActivity extends Activity {
 
         setupFilter();
         setupRail();
-        buildViewer();
+        // Viewer+formatter'lar ilk kullanımda kurulur (ensureViewerBuilt/get*).
 
         root.getViewTreeObserver().addOnGlobalLayoutListener(
                 new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
@@ -231,18 +227,43 @@ public class GalleryActivity extends Activity {
         loadPhotos();
     }
 
-    private void initFormatters() {
-        Locale tr = new Locale("tr", "TR");
-        dayTitle = new SimpleDateFormat("dd MMMM yyyy", tr);
-        monthTitle = new SimpleDateFormat("MMMM yyyy", tr);
-        yearTitle = new SimpleDateFormat("yyyy", tr);
-        dayClock = new SimpleDateFormat("HH:mm", tr);
-        monthClock = new SimpleDateFormat("dd MMM · HH:mm", tr);
-        yearClock = new SimpleDateFormat("dd.MM.yy · HH:mm", tr);
-        viewerStamp = new SimpleDateFormat("dd MMMM yyyy HH:mm", tr);
-        railDay = new SimpleDateFormat("dd", tr);
-        railMonth = new SimpleDateFormat("MMM", tr);
-        railYear = new SimpleDateFormat("yyyy", tr);
+    // Formatter'lar yalnızca ilk kullanıldıkları kapsamda oluşur; onCreate'te
+    // hepsi birden kurulmaz (kullanılmayan kapsamlar hiç oluşmaz). Rail'in 3
+    // formatter'ı kaldırıldı, etiketler group.title'dan türetilir. Hepsi
+    // yalnızca ana iş parçacığından (bind/rebuild/viewer) erişilir.
+    private SimpleDateFormat getDayTitle() {
+        if (dayTitle == null) dayTitle = new SimpleDateFormat("dd MMMM yyyy", new Locale("tr", "TR"));
+        return dayTitle;
+    }
+
+    private SimpleDateFormat getMonthTitle() {
+        if (monthTitle == null) monthTitle = new SimpleDateFormat("MMMM yyyy", new Locale("tr", "TR"));
+        return monthTitle;
+    }
+
+    private SimpleDateFormat getYearTitle() {
+        if (yearTitle == null) yearTitle = new SimpleDateFormat("yyyy", new Locale("tr", "TR"));
+        return yearTitle;
+    }
+
+    private SimpleDateFormat getDayClock() {
+        if (dayClock == null) dayClock = new SimpleDateFormat("HH:mm", new Locale("tr", "TR"));
+        return dayClock;
+    }
+
+    private SimpleDateFormat getMonthClock() {
+        if (monthClock == null) monthClock = new SimpleDateFormat("dd MMM · HH:mm", new Locale("tr", "TR"));
+        return monthClock;
+    }
+
+    private SimpleDateFormat getYearClock() {
+        if (yearClock == null) yearClock = new SimpleDateFormat("dd.MM.yy · HH:mm", new Locale("tr", "TR"));
+        return yearClock;
+    }
+
+    private SimpleDateFormat getViewerStamp() {
+        if (viewerStamp == null) viewerStamp = new SimpleDateFormat("dd MMMM yyyy HH:mm", new Locale("tr", "TR"));
+        return viewerStamp;
     }
 
     private void initCaches() {
@@ -367,15 +388,29 @@ public class GalleryActivity extends Activity {
 
     private void updateRail(int currentGroup) {
         if (rail == null) return;
-        List<String> labels = new ArrayList<>();
+        List<String> labels = new ArrayList<>(groups.size());
         for (Group group : groups) {
-            Date date = new Date(group.dateMillis);
-            if (scope == SCOPE_MONTH) labels.add(railMonth.format(date));
-            else if (scope == SCOPE_YEAR) labels.add(railYear.format(date));
-            else labels.add(railDay.format(date));
+            labels.add(railLabelFromTitle(group.title));
         }
         rail.setData(labels, currentGroup);
         rail.setVisibility(visiblePhotos.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    /**
+     * Kısa rail etiketini tam grup başlığından üretir (tekrar format yok):
+     * gün "dd MMMM yyyy" ilk sözcük (dd), ay "MMMM yyyy" ilk sözcüğün ilk 3
+     * harfi (tr MMM kısaltması tam ay adının ilk 3 harfidir), yıl başlığın aynısı.
+     */
+    private String railLabelFromTitle(String title) {
+        if (title == null || title.isEmpty() || scope == SCOPE_YEAR) {
+            return title == null ? "" : title;
+        }
+        int space = title.indexOf(' ');
+        String head = space >= 0 ? title.substring(0, space) : title;
+        if (scope == SCOPE_MONTH && head.length() > 3) {
+            return head.substring(0, 3);
+        }
+        return head;
     }
 
     private void updateTopBar() {
@@ -417,54 +452,49 @@ public class GalleryActivity extends Activity {
         updateTopBar();
         io.execute(() -> {
             List<Photo> result = new ArrayList<>();
-            boolean failed = false;
-            Cursor cursor = null;
-            try {
-                Uri uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-                String[] projection;
-                String selection;
-                String[] args;
-                if (Build.VERSION.SDK_INT >= 29) {
-                    projection = new String[]{
-                            MediaStore.Images.Media._ID,
-                            MediaStore.Images.Media.DISPLAY_NAME,
-                            MediaStore.Images.Media.DATE_ADDED
-                    };
-                    selection = MediaStore.Images.Media.RELATIVE_PATH + " LIKE ?";
-                    args = new String[]{"%Lofi%"};
-                } else {
-                    projection = new String[]{
-                            MediaStore.Images.Media._ID,
-                            MediaStore.Images.Media.DISPLAY_NAME,
-                            MediaStore.Images.Media.DATE_ADDED,
-                            MediaStore.Images.Media.DATA
-                    };
-                    selection = MediaStore.Images.Media.DATA + " LIKE ?";
-                    args = new String[]{"%Lofi%"};
-                }
-                cursor = getContentResolver().query(uri, projection, selection, args,
-                        MediaStore.Images.Media.DATE_ADDED + " DESC");
-                if (cursor == null) {
-                    failed = true;
-                } else {
-                    int idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID);
-                    int nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME);
-                    int dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED);
-                    while (cursor.moveToNext()) {
-                        long id = cursor.getLong(idCol);
-                        String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
-                        long seconds = dateCol >= 0 ? cursor.getLong(dateCol) : 0L;
-                        long millis = seconds > 0 ? seconds * 1000L : System.currentTimeMillis();
-                        result.add(new Photo(id, name, millis));
-                    }
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "Galeri sorgusu başarısız", e);
-                failed = true;
-            } finally {
-                if (cursor != null) cursor.close();
+            boolean[] failed = {false};
+            String[] projection;
+            String selection;
+            String[] args;
+            String fallbackSelection;
+            if (Build.VERSION.SDK_INT >= 29) {
+                projection = new String[]{
+                        MediaStore.Images.Media._ID,
+                        MediaStore.Images.Media.DISPLAY_NAME,
+                        MediaStore.Images.Media.DATE_ADDED
+                };
+                // İndeksli birebir yol sorgusu; LIKE '%Lofi%' taraması yok.
+                selection = MediaStore.Images.Media.RELATIVE_PATH + " = ? AND "
+                        + MediaStore.Images.Media.IS_PENDING + " = 0";
+                args = new String[]{"Pictures/Lofi/"};
+                fallbackSelection = MediaStore.Images.Media.RELATIVE_PATH + " LIKE ? AND "
+                        + MediaStore.Images.Media.IS_PENDING + " = 0";
+            } else {
+                projection = new String[]{
+                        MediaStore.Images.Media._ID,
+                        MediaStore.Images.Media.DISPLAY_NAME,
+                        MediaStore.Images.Media.DATE_ADDED,
+                        MediaStore.Images.Media.DATA
+                };
+                // DATA mutlak yoldur (.../Pictures/Lofi/...); alt klasörler de eşleşir.
+                selection = MediaStore.Images.Media.DATA + " LIKE ?";
+                args = new String[]{"%Pictures/Lofi/%"};
+                fallbackSelection = selection;
             }
-            final boolean queryFailed = failed;
+            result.addAll(queryPhotos(projection, selection, args, failed));
+            if (result.isEmpty() && !failed[0]) {
+                // Dar sorgu boşsa eski geniş sorguya düş: farklı alt yoldaki
+                // (örn. Pictures/Lofi dışında kalan) kayıtlar kaçmasın.
+                boolean[] fallbackFailed = {false};
+                List<Photo> fallback = queryPhotos(projection, fallbackSelection,
+                        new String[]{"%Lofi%"}, fallbackFailed);
+                if (!fallback.isEmpty()) {
+                    result.addAll(fallback);
+                } else {
+                    failed[0] = fallbackFailed[0];
+                }
+            }
+            final boolean queryFailed = failed[0];
             final List<Photo> loaded = result;
             main.post(() -> {
                 if (!isAlive()) return;
@@ -479,6 +509,38 @@ public class GalleryActivity extends Activity {
                 }
             });
         });
+    }
+
+    /** Tek MediaStore sorgusunu çalıştırır; başarısızlık {@code failed[0]} ile döner. */
+    private List<Photo> queryPhotos(String[] projection, String selection,
+                                    String[] selectionArgs, boolean[] failed) {
+        List<Photo> result = new ArrayList<>();
+        Cursor cursor = null;
+        try {
+            Uri uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            cursor = getContentResolver().query(uri, projection, selection, selectionArgs,
+                    MediaStore.Images.Media.DATE_ADDED + " DESC");
+            if (cursor == null) {
+                failed[0] = true;
+            } else {
+                int idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID);
+                int nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME);
+                int dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED);
+                while (cursor.moveToNext()) {
+                    long id = cursor.getLong(idCol);
+                    String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                    long seconds = dateCol >= 0 ? cursor.getLong(dateCol) : 0L;
+                    long millis = seconds > 0 ? seconds * 1000L : System.currentTimeMillis();
+                    result.add(new Photo(id, name, millis));
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Galeri sorgusu başarısız", e);
+            failed[0] = true;
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        return result;
     }
 
     private void rebuild(long anchorMillis) {
@@ -514,31 +576,62 @@ public class GalleryActivity extends Activity {
     }
 
     private List<Group> buildGroups(List<Photo> photos) {
-        LinkedHashMap<String, Group> map = new LinkedHashMap<>();
+        // Sirali (DATE_ADDED DESC) listede ayni kovadaki fotolar yanyana gelir:
+        // son kovanin [bucketStart, bucketEnd) araligindaki foto Calendar/
+        // format/String.format adimlarinin hicbirine girmeden dogrudan gruba
+        // eklenir. Aralik disinda kalinca Calendar bir kez calisir; baslik yalniz
+        // YENI grup olusurken formatlanir. Map semantiği (dagink ayni gunun tek
+        // grupta birlesmesi) Integer anahtarla aynen korunur.
+        LinkedHashMap<Integer, Group> map = new LinkedHashMap<>();
         Calendar calendar = Calendar.getInstance();
+        Group cachedGroup = null;
+        long bucketStart = 0L;
+        long bucketEnd = 0L;
         for (Photo photo : photos) {
-            calendar.setTimeInMillis(photo.dateMillis);
+            long millis = photo.dateMillis;
+            if (cachedGroup != null && millis >= bucketStart && millis < bucketEnd) {
+                cachedGroup.photos.add(photo);
+                continue;
+            }
+            calendar.setTimeInMillis(millis);
             int year = calendar.get(Calendar.YEAR);
             int month = calendar.get(Calendar.MONTH) + 1;
             int day = calendar.get(Calendar.DAY_OF_MONTH);
-            String key;
-            String title;
-            Date date = new Date(photo.dateMillis);
+            int key;
+            int bucketField;
             if (scope == SCOPE_MONTH) {
-                key = String.format(Locale.US, "%04d%02d", year, month);
-                title = monthTitle.format(date);
+                key = year * 100 + month;
+                bucketField = Calendar.MONTH;
+                calendar.set(year, month - 1, 1, 0, 0, 0);
             } else if (scope == SCOPE_YEAR) {
-                key = String.format(Locale.US, "%04d", year);
-                title = yearTitle.format(date);
+                key = year;
+                bucketField = Calendar.YEAR;
+                calendar.set(year, Calendar.JANUARY, 1, 0, 0, 0);
             } else {
-                key = String.format(Locale.US, "%04d%02d%02d", year, month, day);
-                title = dayTitle.format(date);
+                key = year * 10000 + month * 100 + day;
+                bucketField = Calendar.DAY_OF_MONTH;
+                calendar.set(year, month - 1, day, 0, 0, 0);
             }
+            calendar.set(Calendar.MILLISECOND, 0);
+            bucketStart = calendar.getTimeInMillis();
+            calendar.add(bucketField, 1);
+            bucketEnd = calendar.getTimeInMillis();
+
             Group group = map.get(key);
             if (group == null) {
-                group = new Group(key, title, photo.dateMillis);
+                Date date = new Date(millis);
+                String title;
+                if (scope == SCOPE_MONTH) {
+                    title = getMonthTitle().format(date);
+                } else if (scope == SCOPE_YEAR) {
+                    title = getYearTitle().format(date);
+                } else {
+                    title = getDayTitle().format(date);
+                }
+                group = new Group(String.valueOf(key), title, millis);
                 map.put(key, group);
             }
+            cachedGroup = group;
             group.photos.add(photo);
         }
         return new ArrayList<>(map.values());
@@ -768,13 +861,13 @@ public class GalleryActivity extends Activity {
 
     private String tileStamp(Photo photo) {
         Date date = new Date(photo.dateMillis);
-        if (scope == SCOPE_MONTH) return monthClock.format(date);
-        if (scope == SCOPE_YEAR) return yearClock.format(date);
-        return dayClock.format(date);
+        if (scope == SCOPE_MONTH) return getMonthClock().format(date);
+        if (scope == SCOPE_YEAR) return getYearClock().format(date);
+        return getDayClock().format(date);
     }
 
     private String fullStamp(Photo photo) {
-        return viewerStamp.format(new Date(photo.dateMillis));
+        return getViewerStamp().format(new Date(photo.dateMillis));
     }
 
     private String displayName(Photo photo) {
@@ -838,6 +931,12 @@ public class GalleryActivity extends Activity {
         tv.setTextColor(color);
         if (typeface != null) tv.setTypeface(typeface);
         return tv;
+    }
+
+    /** Viewer agaci ilk acilista kurulur; onCreate'te eager kurulum yok. */
+    private void ensureViewerBuilt() {
+        if (viewerOverlay != null) return;
+        buildViewer();
     }
 
     private void buildViewer() {
@@ -919,6 +1018,7 @@ public class GalleryActivity extends Activity {
     private void openViewer(Photo photo) {
         Integer index = visibleIndex.get(photo.id);
         if (index == null) return;
+        ensureViewerBuilt();
         viewerPhotos = new ArrayList<>(visiblePhotos);
         if (viewerPhotos.isEmpty()) return;
         viewerPosition = Math.max(0, Math.min(index, viewerPhotos.size() - 1));
@@ -1073,7 +1173,7 @@ public class GalleryActivity extends Activity {
             final Bitmap bitmap = decode(photo.id, fullTarget, false);
             if (bitmap != null) fullCache.put(photo.id, bitmap);
             main.post(() -> {
-                if (!isAlive() || request != fullRequest
+                if (!isAlive() || request != fullRequest || viewerOverlay == null
                         || viewerOverlay.getVisibility() != View.VISIBLE) return;
                 if (bitmap != null) {
                     applyFull(photo, bitmap);
@@ -1470,27 +1570,42 @@ public class GalleryActivity extends Activity {
             int height = resolveSize(getSuggestedMinimumHeight(), heightSpec);
             setMeasuredDimension(width, height);
 
-            contentWidth = Math.max(0, width - getPaddingLeft() - getPaddingRight());
-            cellSize = contentWidth > 0
-                    ? Math.max(1, (contentWidth - gap * (COLUMNS - 1)) / COLUMNS) : 0;
-            itemTops = new int[items.size()];
-            itemHeights = new int[items.size()];
-            int y = 0;
-            for (int i = 0; i < items.size(); i++) {
-                GridEntry entry = items.get(i);
-                int itemHeight = entry.type == ITEM_HEADER ? headerHeight : cellSize;
-                itemTops[i] = y;
-                itemHeights[i] = itemHeight;
-                y += itemHeight;
-                if (entry.type == ITEM_ROW) y += gap;
+            int newContentWidth = Math.max(0, width - getPaddingLeft() - getPaddingRight());
+            int newCellSize = newContentWidth > 0
+                    ? Math.max(1, (newContentWidth - gap * (COLUMNS - 1)) / COLUMNS) : 0;
+            // Geometri onbellegi: itemTops/itemHeights yalniz setItems
+            // (layoutDirty) veya genislik/hucre boyutu degisince yeniden
+            // hesaplanir. Kaydirma sirasinda setScrollYInternal'in tetikledigi
+            // requestLayout -> onMeasure artik O(n) dongu+tahsis yapmaz (O(1)).
+            boolean geometryStale = layoutDirty
+                    || newContentWidth != contentWidth
+                    || newCellSize != cellSize
+                    || itemTops.length != items.size()
+                    || itemHeights.length != items.size();
+            contentWidth = newContentWidth;
+            cellSize = newCellSize;
+            if (geometryStale) {
+                if (itemTops.length != items.size()) itemTops = new int[items.size()];
+                if (itemHeights.length != items.size()) itemHeights = new int[items.size()];
+                int y = 0;
+                for (int i = 0; i < items.size(); i++) {
+                    GridEntry entry = items.get(i);
+                    int itemHeight = entry.type == ITEM_HEADER ? headerHeight : cellSize;
+                    itemTops[i] = y;
+                    itemHeights[i] = itemHeight;
+                    y += itemHeight;
+                    if (entry.type == ITEM_ROW) y += gap;
+                }
+                contentHeight = y;
             }
-            contentHeight = y;
             int viewportHeight = Math.max(0, height - getPaddingTop() - getPaddingBottom());
             maxScroll = Math.max(0, contentHeight - viewportHeight);
             scrollY = clamp(scrollY);
             layoutDirty = false;
-            sticky.measure(MeasureSpec.makeMeasureSpec(contentWidth, MeasureSpec.EXACTLY),
-                    MeasureSpec.makeMeasureSpec(headerHeight, MeasureSpec.EXACTLY));
+            if (geometryStale) {
+                sticky.measure(MeasureSpec.makeMeasureSpec(contentWidth, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(headerHeight, MeasureSpec.EXACTLY));
+            }
         }
 
         @Override

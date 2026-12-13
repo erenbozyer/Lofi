@@ -16,8 +16,6 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Locale;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Bir JPEG dosyasını cihaz galerisine yayınlar.
@@ -34,7 +32,6 @@ public final class GalleryPublisher {
     private static final String ALBUM = "Lofi";
     private static final String MIME = "image/jpeg";
     private static final String RAW_MIME = "image/x-adobe-dng";
-    private static final long SCAN_TIMEOUT_SECONDS = 10L;
 
     private GalleryPublisher() { }
 
@@ -157,35 +154,24 @@ public final class GalleryPublisher {
             return null;
         }
 
-        final Uri[] scanned = new Uri[1];
-        final CountDownLatch latch = new CountDownLatch(1);
+        // Tarama arka planda istenir; sonucu beklenmez. Dosya zaten galeri
+        // klasöründe olduğundan Uri file:// olarak döndürülür; tarama
+        // başlatılamasa bile kopya başarılı sayılır.
         try {
             MediaScannerConnection.scanFile(ctx,
                     new String[]{dest.getAbsolutePath()},
                     new String[]{mimeType},
-                    (path, uri) -> {
-                        scanned[0] = uri;
-                        latch.countDown();
-                    });
+                    (path, uri) -> { });
         } catch (Exception e) {
-            Log.e(TAG, "scanFile failed", e);
-            return null;
+            Log.w(TAG, "scanFile failed, file kept: " + dest, e);
         }
-
-        try {
-            latch.await(SCAN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-
-        // Tarama geri çağrısı gelmezse bile dosya galeri klasöründe duruyor.
-        return scanned[0] != null ? scanned[0] : Uri.fromFile(dest);
+        return Uri.fromFile(dest);
     }
 
     private static void copy(File src, OutputStream out) throws Exception {
         InputStream in = new FileInputStream(src);
         try {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[64 * 1024];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
         } finally {

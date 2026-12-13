@@ -164,10 +164,11 @@ public final class OriginalDenoiser {
             mfx[x] = p - i;
         }
 
-        // Satır bantları: yalnızca bant kadar geçici dizi kullanılır.
+        // Satır bantları: bant dizisi döngü dışında bir kez ayrılır; son
+        // bantta rows gerçek satır sayısıyla sınırlanır.
+        final int[] band = new int[w * BAND_ROWS];
         for (int yStart = 0; yStart < h; yStart += BAND_ROWS) {
             int rows = Math.min(BAND_ROWS, h - yStart);
-            int[] band = new int[w * rows];
             target.getPixels(band, 0, w, 0, yStart, w, rows);
 
             for (int r = 0; r < rows; r++) {

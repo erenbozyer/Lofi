@@ -141,7 +141,11 @@ final class PreviewFilter {
                 return false;
             }
             try {
-                parsed = Lut3D.parse(lib.readLut(entry));
+                parsed = FilmLibrary.getParsedLut(entry);
+                if (parsed == null) {
+                    reset();
+                    return false;
+                }
             } catch (Exception e) {
                 reset();
                 return false;
@@ -476,7 +480,7 @@ final class PreviewFilter {
                 }
 
                 if (l3 != null) {
-                    l3.sample(clamp01(fr), clamp01(fg), clamp01(fb), out3);
+                    l3.sample(fr, fg, fb, out3);
                     fr = out3[0];
                     fg = out3[1];
                     fb = out3[2];

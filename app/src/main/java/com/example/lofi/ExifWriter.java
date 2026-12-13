@@ -79,24 +79,32 @@ public final class ExifWriter {
 
     private ExifWriter() { }
 
+    /** Kaynak EXIF'in çekim başına bir kez okunmuş anlık görüntüsü. */
+    public static final class ExifSnapshot {
+        // COPY_TAGS ile aynı sırada; null = alanda değer yok.
+        private final String[] values;
+
+        private ExifSnapshot(String[] values) {
+            this.values = values;
+        }
+    }
+
     /**
-     * Kaynak kamera JPEG'indeki EXIF alanlarını var olan hedef JPEG dosyasının
-     * üzerine yazar.
+     * Kaynak kamera JPEG'indeki EXIF alanlarını tek kez okur.
      *
-     * <p>Kaynak baytlar decode/denoise ile değişmez; okuma burada, hedef dosya
-     * yazıldıktan sonra yapılır ve aynı baytlar ORIG ve LOFI için yeniden
-     * kullanılır. Kopyalanacak alan yoksa veya herhangi bir hata oluşursa
-     * sessizce vazgeçilir.</p>
+     * <p>Çekim başına bir kez çağrılır; dönen anlık görüntü ORIG ve LOFI
+     * hedeflerinin ikisine de {@link #apply} ile uygulanır, kaynak ikinci
+     * kez ayrıştırılmaz. Hata durumunda boş anlık görüntü döner (istisna
+     * fırlatılmaz).</p>
      *
      * @param sourceJpeg orijinal kamera JPEG baytları (null/boş olabilir)
-     * @param targetJpeg üzerine EXIF yazılacak mevcut JPEG dosyası
-     * @return en az bir alan yazılıp dosya kaydedildiyse {@code true}
+     * @param tempDir    API 21–23 kaynağının geçici dosyası için dizin
+     *                   (var olan bir hedef dizini; null olabilir)
      */
-    public static boolean copyFrom(byte[] sourceJpeg, File targetJpeg) {
-        if (sourceJpeg == null || sourceJpeg.length == 0
-                || targetJpeg == null || !targetJpeg.isFile()
-                || targetJpeg.length() <= 0L) {
-            return false;
+    public static ExifSnapshot read(byte[] sourceJpeg, File tempDir) {
+        String[] values = new String[COPY_TAGS.length];
+        if (sourceJpeg == null || sourceJpeg.length == 0) {
+            return new ExifSnapshot(values);
         }
 
         File sourceTemp = null;
@@ -106,23 +114,48 @@ public final class ExifWriter {
                 // Akış kurucusu: geçici dosya gerekmez, yalnızca başlık okunur.
                 source = new ExifInterface(new ByteArrayInputStream(sourceJpeg));
             } else {
-                // API 21–23: yalnızca yol kurucusu var. Kaynağı hedefle aynı
+                // API 21–23: yalnızca yol kurucusu var. Kaynağı verilen
                 // dizine yaz, oku; finally bloğunda sil.
-                File dir = targetJpeg.getAbsoluteFile().getParentFile();
+                File dir = tempDir != null ? tempDir : new File(".");
                 sourceTemp = File.createTempFile("lofi_exif_src_", ".jpg", dir);
                 try (OutputStream os = new FileOutputStream(sourceTemp)) {
                     os.write(sourceJpeg);
                 }
                 source = new ExifInterface(sourceTemp.getAbsolutePath());
             }
+            for (int i = 0; i < COPY_TAGS.length; i++) {
+                values[i] = clean(source.getAttribute(COPY_TAGS[i]));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "EXIF read skipped", t);
+        } finally {
+            deleteQuietly(sourceTemp);
+        }
+        return new ExifSnapshot(values);
+    }
 
+    /**
+     * Daha önce {@link #read} ile alınmış kaynak EXIF anlık görüntüsünü
+     * var olan hedef JPEG dosyasının üzerine yazar.
+     *
+     * @param snapshot {@link #read} çıktısı (null olabilir)
+     * @param targetJpeg üzerine EXIF yazılacak mevcut JPEG dosyası
+     * @return en az bir alan yazılıp dosya kaydedildiyse {@code true}
+     */
+    public static boolean apply(ExifSnapshot snapshot, File targetJpeg) {
+        if (snapshot == null || targetJpeg == null || !targetJpeg.isFile()
+                || targetJpeg.length() <= 0L) {
+            return false;
+        }
+
+        try {
             ExifInterface target = new ExifInterface(targetJpeg.getAbsolutePath());
             boolean copied = false;
-            for (String tag : COPY_TAGS) {
-                String value = clean(source.getAttribute(tag));
+            for (int i = 0; i < COPY_TAGS.length; i++) {
+                String value = snapshot.values[i];
                 if (value == null) continue;
                 try {
-                    target.setAttribute(tag, value);
+                    target.setAttribute(COPY_TAGS[i], value);
                     copied = true;
                 } catch (Throwable ignored) {
                     // Bozuk tek alan diğerlerini engellemesin.
@@ -135,9 +168,26 @@ public final class ExifWriter {
         } catch (Throwable t) {
             Log.w(TAG, "EXIF copy skipped", t);
             return false;
-        } finally {
-            deleteQuietly(sourceTemp);
         }
+    }
+
+    /**
+     * Kaynak kamera JPEG'indeki EXIF alanlarını var olan hedef JPEG dosyasının
+     * üzerine yazar. Çekim başına tek okuma için {@link #read} + {@link #apply}
+     * kullanılmalıdır; bu metot tek hedeflik uyumluluk kısayoludur.
+     *
+     * @param sourceJpeg orijinal kamera JPEG baytları (null/boş olabilir)
+     * @param targetJpeg üzerine EXIF yazılacak mevcut JPEG dosyası
+     * @return en az bir alan yazılıp dosya kaydedildiyse {@code true}
+     */
+    public static boolean copyFrom(byte[] sourceJpeg, File targetJpeg) {
+        if (sourceJpeg == null || sourceJpeg.length == 0
+                || targetJpeg == null || !targetJpeg.isFile()
+                || targetJpeg.length() <= 0L) {
+            return false;
+        }
+        File dir = targetJpeg.getAbsoluteFile().getParentFile();
+        return apply(read(sourceJpeg, dir), targetJpeg);
     }
 
     /** HAL'in doldurabileceği sondaki boşluk/NUL işaretlerini temizler. */
