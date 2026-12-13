@@ -87,19 +87,15 @@ public final class Developer {
             small.recycle();
 
             float[] gains = WhiteBalance.gains(thumb, thumb.length);
-            WhiteBalance.apply(thumb, 0, thumb.length, gains);
 
-            FilmEngine engine = new FilmEngine(stock, seed, w, h, thumb, tw, th);
+            // WB ayrı geçişte uygulanmaz: kazançlar FilmEngine kurulumunda
+            // ton LUT'larına ve BYTE2F tablolarına katlanır (thumb ham kalır).
+            FilmEngine engine = new FilmEngine(stock, seed, w, h, thumb, tw, th, gains);
             if (lut != null) engine.setLut3D(lut);
             // Mutable kaynakta bantlar kaynağa geri yazılır; ikinci büyük
             // ARGB ayrılmaz. Immutable kaynakta ayrı çıkış bitmap'i fallback'i.
             Bitmap out = src.isMutable() ? src
                     : Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-
-            // Kazançlar 256'lık kanal tablosuna çevrilir: piksel başına float
-            // çarpma yerine üç tamsayı lookup yapılır.
-            final int[] wbLut = WhiteBalance.lut(gains);
-            final boolean wbIdentity = WhiteBalance.isIdentity(gains);
 
             // 64 satırlık bantlar, PARTS parçaya bölünüp paralel işlenir.
             // Bant dizisi döngü dışında bir kez ayrılır; son bantta rows
@@ -108,7 +104,6 @@ public final class Developer {
             for (int y = 0; y < h; y += BAND) {
                 int rows = Math.min(BAND, h - y);
                 src.getPixels(band, 0, w, 0, y, w, rows);
-                if (!wbIdentity) WhiteBalance.applyLut(band, 0, w * rows, wbLut);
 
                 final int yStart = y;
                 CountDownLatch latch = new CountDownLatch(PARTS);

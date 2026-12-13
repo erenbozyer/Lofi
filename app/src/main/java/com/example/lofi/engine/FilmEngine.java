@@ -170,6 +170,10 @@ public final class FilmEngine {
     private final float[] lutR = new float[256];
     private final float[] lutG = new float[256];
     private final float[] lutB = new float[256];
+    // WB katlanmış tablolar: byte2f*[i] = BYTE2F[wb[i]], s2l*[i] = S2L[wb[i]].
+    // Kimlik kazançta statik BYTE2F/S2L tablolarına alias verilir.
+    private final float[] byte2fR, byte2fG, byte2fB;
+    private final float[] s2lR, s2lG, s2lB;
     private final float[] shadow, hiTint, colorSep;
     private final boolean hasHueMix;
     private float tempR, tempB, tintG, tintRB, satMul, vib;
@@ -212,6 +216,45 @@ public final class FilmEngine {
      * @param tw,th  önizleme boyutu
      */
     public FilmEngine(FilmStock stock, long seedLong, int w, int h, int[] thumb, int tw, int th) {
+        this(stock, seedLong, w, h, thumb, tw, th, null);
+    }
+
+    /**
+     * WB kazançlarını ton LUT'larına ve {@code BYTE2F}/{@code S2L} tablolarına
+     * katlayarak kurar; ayrı bir WB geçişi gerekmez. {@code wbGains} null,
+     * eksik veya kimlik (1,1,1) ise davranış 7 parametreli kurucuyla aynıdır.
+     * Bu overload'da {@code thumb} ve {@code processRow} girdisi WB uygulanmamış
+     * (ham) piksellerdir; sıra aynen korunur: önce WB, sonra ton
+     * ({@code lutRwb[i] = lutR[wb[i]]}).
+     *
+     * @param wbGains {@link WhiteBalance#gains} çıktısı (R,G,B), null olabilir
+     */
+    public FilmEngine(FilmStock stock, long seedLong, int w, int h, int[] thumb, int tw, int th,
+                      float[] wbGains) {
+        // WB tablosu WhiteBalance.lut ile üretilir: (int)(c*g+0.5f) + clamp,
+        // eski bant/thumb geçişiyle birebir aynı yuvarlama.
+        final int[] wb = (wbGains != null && wbGains.length >= 3 && !WhiteBalance.isIdentity(wbGains))
+                ? WhiteBalance.lut(wbGains) : null;
+        if (wb == null) {
+            byte2fR = BYTE2F; byte2fG = BYTE2F; byte2fB = BYTE2F;
+            s2lR = S2L; s2lG = S2L; s2lB = S2L;
+        } else {
+            byte2fR = new float[256];
+            byte2fG = new float[256];
+            byte2fB = new float[256];
+            s2lR = new float[256];
+            s2lG = new float[256];
+            s2lB = new float[256];
+            for (int i = 0; i < 256; i++) {
+                int wr = wb[i], wg = wb[256 + i], wbb = wb[512 + i];
+                byte2fR[i] = BYTE2F[wr];
+                byte2fG[i] = BYTE2F[wg];
+                byte2fB[i] = BYTE2F[wbb];
+                s2lR[i] = S2L[wr];
+                s2lG[i] = S2L[wg];
+                s2lB[i] = S2L[wbb];
+            }
+        }
         this.film = stock;
         this.width = w;
         this.height = h;
@@ -282,10 +325,19 @@ public final class FilmEngine {
         hasHueMix = !stock.mono && !isIdentity(stock.hueMix);
 
         // Kanal başına LUT: sıcaklık/tint çarpımı kurulumda yapılır (piksel başına 4 çarpma eksilir).
-        for (int i = 0; i < 256; i++) {
-            lutR[i] = lut[i] * tempR * tintRB;
-            lutG[i] = lut[i] * tintG;
-            lutB[i] = lut[i] * tempB * tintRB;
+        // WB varsa önce WB, sonra ton: lutRwb[i] = lutR[wb[i]] (aynı çarpma sırası).
+        if (wb == null) {
+            for (int i = 0; i < 256; i++) {
+                lutR[i] = lut[i] * tempR * tintRB;
+                lutG[i] = lut[i] * tintG;
+                lutB[i] = lut[i] * tempB * tintRB;
+            }
+        } else {
+            for (int i = 0; i < 256; i++) {
+                lutR[i] = lut[wb[i]] * tempR * tintRB;
+                lutG[i] = lut[wb[256 + i]] * tintG;
+                lutB[i] = lut[wb[512 + i]] * tempB * tintRB;
+            }
         }
 
         satActive = satMul != 1f || vib != 0f;
@@ -300,7 +352,7 @@ public final class FilmEngine {
         midLuma = new float[mw * mh];
         for (int i = 0; i < mw * mh; i++) {
             int p = thumb[i];
-            midLuma[i] = luma(BYTE2F[(p >> 16) & 255], BYTE2F[(p >> 8) & 255], BYTE2F[p & 255]);
+            midLuma[i] = luma(byte2fR[(p >> 16) & 255], byte2fG[(p >> 8) & 255], byte2fB[p & 255]);
         }
         boxBlur(midLuma, mw, mh, Math.max(1, Math.round(Math.max(mw, mh) * 0.0025f)), 2);
 
@@ -323,9 +375,9 @@ public final class FilmEngine {
                             int sx = Math.min(tw - 1, gx * 2 + dx);
                             int sy = Math.min(th - 1, gy * 2 + dy);
                             int p = thumb[sy * tw + sx];
-                            r += S2L[(p >> 16) & 255];
-                            g += S2L[(p >> 8) & 255];
-                            b += S2L[p & 255];
+                            r += s2lR[(p >> 16) & 255];
+                            g += s2lG[(p >> 8) & 255];
+                            b += s2lB[p & 255];
                         }
                     }
                     r /= 4f; g /= 4f; b /= 4f;
@@ -476,6 +528,7 @@ public final class FilmEngine {
         final boolean doVig = vigCurve != null;
 
         final float[] lutR = this.lutR, lutG = this.lutG, lutB = this.lutB;
+        final float[] b2fR = byte2fR, b2fG = byte2fG, b2fB = byte2fB;
         final float[] mid = midLuma, halM = halMap;
         final float[] bR = bloomR, bG = bloomG, bB = bloomB;
         final float fadeM = fadeMul, fadeA = fadeAdd;
@@ -524,9 +577,9 @@ public final class FilmEngine {
             int ri = (p >> 16) & 255;
             int gi = (p >> 8) & 255;
             int bi = p & 255;
-            float r0 = BYTE2F[ri];
-            float g0 = BYTE2F[gi];
-            float b0 = BYTE2F[bi];
+            float r0 = b2fR[ri];
+            float g0 = b2fG[gi];
+            float b0 = b2fB[bi];
 
             float r, g, b;
             if (mono) {
@@ -619,10 +672,10 @@ public final class FilmEngine {
             if (doDenoise) {
                 int xr = x < widthL - 1 ? x + 1 : x;
                 int pR = src[srcOff + xr];
-                float yR = luma(BYTE2F[(pR >> 16) & 255], BYTE2F[(pR >> 8) & 255], BYTE2F[pR & 255]);
+                float yR = luma(b2fR[(pR >> 16) & 255], b2fG[(pR >> 8) & 255], b2fB[pR & 255]);
                 float crC = r0 - srcY, cbC = b0 - srcY;
-                float crR = BYTE2F[(pR >> 16) & 255] - yR;
-                float cbR = BYTE2F[pR & 255] - yR;
+                float crR = b2fR[(pR >> 16) & 255] - yR;
+                float cbR = b2fB[pR & 255] - yR;
                 if (x == 0) { prevCr = crC; prevCb = cbC; }
                 float crSm = 0.25f * prevCr + 0.5f * crC + 0.25f * crR;
                 float cbSm = 0.25f * prevCb + 0.5f * cbC + 0.25f * cbR;

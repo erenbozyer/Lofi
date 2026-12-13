@@ -21,6 +21,7 @@ import android.graphics.drawable.TransitionDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -30,6 +31,7 @@ import android.util.AttributeSet;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.LruCache;
+import android.util.Size;
 import android.util.TypedValue;
 import android.view.GestureDetector;
 import android.view.Gravity;
@@ -62,6 +64,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Uygulama içi galeri.
@@ -130,10 +133,17 @@ public class GalleryActivity extends Activity {
     private long lastScopeChange;
 
     private ExecutorService io;
+    // Viewer tam boy decode'u thumbnail'larla aynı havuza girmez; onlarca
+    // küçük resmin arkasında beklemez. Aktivite ömrüne bağlıdır, viewer
+    // kapanışında kapatılmaz (bkz. onDestroy).
+    private ExecutorService viewerIo;
     private Handler main;
     private LruCache<Long, Bitmap> thumbCache;
     private LruCache<Long, Bitmap> fullCache;
     private final Set<Long> pendingThumbs = new HashSet<>();
+    // Yalnızca ana iş parçacığından erişilir (submit + main.post + iptal).
+    private final Map<Long, Future<?>> pendingThumbTasks = new HashMap<>();
+    private final Map<Long, CancellationSignal> pendingThumbSignals = new HashMap<>();
     private int thumbTarget;
     private int fullTarget;
     private int tileSize;
@@ -164,7 +174,8 @@ public class GalleryActivity extends Activity {
     private Photo viewerPhoto;
     private ZoomImageView pendingViewerImage;
     private ValueAnimator viewerAnimator;
-    private int fullRequest;
+    // Arka plan görevleri başlangıçta bayat isteği atlamak için okur.
+    private volatile int fullRequest;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -191,6 +202,7 @@ public class GalleryActivity extends Activity {
         initCaches();
         io = Executors.newFixedThreadPool(
                 Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())));
+        viewerIo = Executors.newFixedThreadPool(2);
         main = new Handler(Looper.getMainLooper());
 
         backButton.setOnClickListener(v -> finish());
@@ -799,11 +811,21 @@ public class GalleryActivity extends Activity {
         image.setAlpha(1f);
         image.setTag(photo.id);
         if (!allowLoad) return;
+        // Viewer açıkken yeni küçük resim kuyruğa girmez; closeViewer
+        // bittiğinde grid.refreshVisibleThumbs() kaldığı yerden sürdürür.
+        if (isViewerOpen()) return;
         if (!pendingThumbs.add(photo.id)) return;
-        submit(() -> {
-            final Bitmap bitmap = decode(photo.id, thumbTarget, true);
+        final CancellationSignal signal = new CancellationSignal();
+        pendingThumbSignals.put(photo.id, signal);
+        Future<?> task = submit(() -> {
+            final Bitmap bitmap = decodeThumb(photo.id, thumbTarget, signal);
             main.post(() -> {
-                pendingThumbs.remove(photo.id);
+                // İptal edilmiş bayat görev, aynı fotoğrafın yeni kaydını silmesin.
+                if (pendingThumbSignals.get(photo.id) == signal) {
+                    pendingThumbs.remove(photo.id);
+                    pendingThumbTasks.remove(photo.id);
+                    pendingThumbSignals.remove(photo.id);
+                }
                 if (!isAlive() || bitmap == null) return;
                 thumbCache.put(photo.id, bitmap);
                 Object tag = image.getTag();
@@ -813,17 +835,102 @@ public class GalleryActivity extends Activity {
                     image.setAlpha(0f);
                     image.animate().alpha(1f).setDuration(180).start();
                 }
-                if (!grid.isScrolling()) grid.refreshVisibleThumbs();
+                if (!grid.isScrolling() && !isViewerOpen()) grid.refreshVisibleThumbs();
             });
         });
+        if (task != null) {
+            // main.post ancak bu ana iş parçacığı işini bitirince çalışır;
+            // görev önceden tamamlansa bile kayıt silinmeden önce yazılır.
+            pendingThumbTasks.put(photo.id, task);
+        } else {
+            pendingThumbs.remove(photo.id);
+            pendingThumbSignals.remove(photo.id);
+        }
     }
 
-    private void submit(Runnable task) {
-        if (io == null || io.isShutdown()) return;
+    private Future<?> submit(Runnable task) {
+        if (io == null || io.isShutdown()) return null;
         try {
-            io.execute(task);
+            return io.submit(task);
         } catch (RuntimeException ignored) {
             // Aktivite kapanırken yeni iş kabul edilmez.
+            return null;
+        }
+    }
+
+    private void submitViewer(Runnable task) {
+        if (viewerIo == null || viewerIo.isShutdown()) return;
+        try {
+            viewerIo.execute(task);
+        } catch (RuntimeException ignored) {
+            // Aktivite kapanırken yeni iş kabul edilmez.
+        }
+    }
+
+    /**
+     * Bekleyen küçük resim işlerini iptal eder: kuyruktakiler hiç başlamaz,
+     * çalışmakta olanlar API 29+ üzerinde sinyal ile durdurulur. Yalnızca
+     * ana iş parçacığından çağrılır.
+     */
+    private void cancelPendingThumbs() {
+        for (Future<?> task : pendingThumbTasks.values()) {
+            if (task != null) task.cancel(false);
+        }
+        for (CancellationSignal signal : pendingThumbSignals.values()) {
+            if (signal != null) signal.cancel();
+        }
+        pendingThumbTasks.clear();
+        pendingThumbSignals.clear();
+        pendingThumbs.clear();
+    }
+
+    /**
+     * OS küçük resim kaynağı: API 29+ {@code loadThumbnail}, API 21-28
+     * {@code MINI_KIND}. Kaynak bulunamazsa/hata verirse örneklemeli
+     * {@link #decode} fallback'ine düşülür. İptal edilmiş sinyalde
+     * fallback çalıştırılmaz (viewer açıkken boşa decode yapılmaz).
+     * Kırpma/ölçekleme ImageView'daki CENTER_CROP ile yapılır; dönen
+     * bitmap küçük olabilir.
+     */
+    private Bitmap decodeThumb(long id, int target, CancellationSignal signal) {
+        if (signal != null && signal.isCanceled()) return null;
+        Uri uri = ContentUris.withAppendedId(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
+        Bitmap bitmap = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                bitmap = getContentResolver().loadThumbnail(
+                        uri, new Size(target, target), signal);
+            } else {
+                bitmap = MediaStore.Images.Thumbnails.getThumbnail(
+                        getContentResolver(), id,
+                        MediaStore.Images.Thumbnails.MINI_KIND, null);
+            }
+        } catch (Exception | OutOfMemoryError e) {
+            if (signal != null && signal.isCanceled()) return null;
+            Log.w(TAG, "OS küçük resmi alınamadı, decode fallback", e);
+        }
+        if (bitmap != null) return downscaleToFit(bitmap, target);
+        if (signal != null && signal.isCanceled()) return null;
+        return decode(id, target, true);
+    }
+
+    /** Sağlayıcının hedef boyutu aşan küçük resmini en-boy koruyarak küçültür. */
+    private Bitmap downscaleToFit(Bitmap source, int target) {
+        if (source == null || target <= 0) return source;
+        int width = source.getWidth();
+        int height = source.getHeight();
+        int longest = Math.max(width, height);
+        if (longest <= target || width <= 0 || height <= 0) return source;
+        float scale = target / (float) longest;
+        int newWidth = Math.max(1, Math.round(width * scale));
+        int newHeight = Math.max(1, Math.round(height * scale));
+        try {
+            // Kaynak geri dönüştürülmez: ölçekli kopya bağımsızdır.
+            return Bitmap.createScaledBitmap(source, newWidth, newHeight, true);
+        } catch (Exception | OutOfMemoryError e) {
+            Log.w(TAG, "Küçük resim küçültülemedi", e);
+            return source;
         }
     }
 
@@ -1046,6 +1153,8 @@ public class GalleryActivity extends Activity {
         viewerOverlay.setAlpha(0f);
         applySystemBarTheme(false);
         setViewerChrome(true, false);
+        // Tam boy decode ayrı havuzda; bekleyen küçük resimler iptal edilir.
+        cancelPendingThumbs();
         loadFull(viewerPhoto);
 
         final ValueAnimator open = ValueAnimator.ofFloat(0f, 1f);
@@ -1169,7 +1278,9 @@ public class GalleryActivity extends Activity {
             return;
         }
         final int request = ++fullRequest;
-        submit(() -> {
+        submitViewer(() -> {
+            // Kuyrukta beklerken sayfa değiştiyse bayat decode yapılmaz.
+            if (request != fullRequest) return;
             final Bitmap bitmap = decode(photo.id, fullTarget, false);
             if (bitmap != null) fullCache.put(photo.id, bitmap);
             main.post(() -> {
@@ -1229,6 +1340,8 @@ public class GalleryActivity extends Activity {
                 pendingViewerImage = null;
                 viewerPaging = false;
                 applySystemBarTheme(true);
+                // Viewer havuzu açık kalır; bekleyen küçük resimler sürsün.
+                if (isAlive() && grid != null) grid.refreshVisibleThumbs();
             }
         });
         viewerAnimator = close;
@@ -1259,7 +1372,9 @@ public class GalleryActivity extends Activity {
         if (gridTransition != null) gridTransition.cancel();
         if (filterAnimator != null) filterAnimator.cancel();
         if (viewerAnimator != null) viewerAnimator.cancel();
+        cancelPendingThumbs();
         if (io != null) io.shutdownNow();
+        if (viewerIo != null) viewerIo.shutdownNow();
         if (main != null) main.removeCallbacksAndMessages(null);
         if (thumbCache != null) thumbCache.evictAll();
         if (fullCache != null) fullCache.evictAll();
