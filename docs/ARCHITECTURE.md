@@ -74,7 +74,7 @@ Lofi/
 │     ├─ AndroidManifest.xml          # 3 Activity: Main, Gallery, FilmPicker
 │     ├─ assets/
 │     │  ├─ presets/film_presets.json # 451 XMP türevi tarif
-│     │  └─ luts/luts.json + 64 .cube # 3D LUT kataloğu ve dosyaları
+│     │  └─ luts/luts.json + 64 .cube # 3D LUT kataloğu; .cube dosyaları LF3D binary (text de destekli)
 │     ├─ java/com/example/lofi/
 │     │  ├─ MainActivity.java         # UI, delegasyonlar, durum/galeri/Wi-Fi
 │     │  ├─ CameraController.java      # Arayüz + DTO (SizeWH, LensInfo, FlashMode, Config)
@@ -163,4 +163,5 @@ Lofi/
 - **Önizleme maliyeti:** Canlı filtre cihaz kapasitesine göre ≤720 pikselde (düşük RAM/maliyet artışında 480'e düşer, hafif luma unsharp), arka planda `preview-filter` thread'inde çalışır (~20 fps, gecikmede kare atlanır). Önizleme artık `WhiteBalance.gains` + WB uygulamasını da yapıyor (kare başına ~1.5–2 ms, %70/30 yumuşatma); sıra çekimle aynıdır: WB → ton → efekt. ORIG denoise uyarlanır hale geldi: 12 MP'de kroma adımı kapalı, ORIG JPEG 92 → süre ~0.30–0.65 sn.
 - **Ayar durumu:** lens/oran/zamanlayıcı/JPEG/ızgara/ses **ve flaş modu** `SettingsStore` üzerinden `SharedPreferences` içinde kalıcıdır. `camera2` + multi-frame denoise/HDR hâlâ teknik borçtur (stock kamera temizliği için uzun vadeli çözüm).
 - **Kod düzeni:** Sorumluluklar `MainActivity` (kamera), `GalleryActivity`, `FilmPickerActivity`, `ShotProcessor`, `Developer`, `GalleryPublisher` ve `engine/` arasında ayrılmıştır. Yeni özellikler bu sınırları büyütmeden eklenmeli; yeni Activity/sınıf eklenince bu dosya ve `AGENTS.md` orkestratör tarafından güncellenmelidir.
+- **Optimizasyon (Dalga 1/2):** Band tamponu ve LUT önbelleği süreçte tek; `inMutable` decode + yerinde develop ile tepe ARGB 2×48 MB → ~48 MB. WB tam kare geçişi kalkıp ton LUT'larına katlandı (66 senaryoda 8-bit çıktı birebir). `FilmLibrary.getShared` katalog/parsed-LUT önbelleği; FilmPicker tek-geçiş sayaç + 150 ms debounce; PhotoGrid O(1) geometri; galeri OS thumbnail API + ayrı viewer havuzu; Camera2 HandlerThread nihai kapanışta kapatılıyor. 64 LUT 8-bit `LF3D` binary'ye çevrildi (maks kanal farkı 0.00195 < 1/255, APK ~1,65 MB küçüldü); text `.cube` içe aktarma korunuyor.
 - **Ağ yüzeyi:** `ZXing` bağımlılığı kaldırıldı. `INTERNET` / `ACCESS_WIFI_STATE` izinleri `ShareServer` tarafından kullanılıyor: yalnızca yerel ağda, 8024 portunda, her başlatmada yenilenen rastgele token ile; `onPause` ve `onDestroy`'da durur; harici sunucu/host çağrısı yok. Foreground service olmadığından arka planda süreç öldürülebilir.

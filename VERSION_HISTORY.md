@@ -10,6 +10,9 @@ Yeni bir kayıt: en üste eklenir, commit mesajı `[skip ci]` içeriyorsa dökü
 
 | Tarih | Commit | Değişiklik (kısa) | Döküman |
 |---|---|---|---|
+| 2026-12-13 | `1cf64bc` | Dalga 2: WB LUT katlama, OS thumbnail, binary LUT (~1,65 MB) | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
+| 2026-12-13 | `e595fcb` | Build düzeltmesi: FilmPicker ileri referans | — bugfix |
+| 2026-12-13 | `d9e6979` | Dalga 1: bellek/LUT/katalog/galeri/thread optimizasyonları | ⚠️ → bu turda `docs/*` güncellendi |
 | 2026-12-13 | `bdd261f` | Aşama 4: deneysel RAW/DNG (kapalı) + JPEG-only fallback | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-13 | `3a288ab` | Aşama 3a: 3 kare medyan birleştirme (kapalı) + 11 test | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-13 | `fb822a4` | Kamera API ayarı (Legacy/Camera2) + 43 JVM testi | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
