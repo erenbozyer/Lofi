@@ -58,7 +58,10 @@ import java.util.concurrent.atomic.AtomicReference;
  *       endeks eşlemesiyle tutulur, {@link LensInfo#id} endeks döner.</li>
  *   <li>Manuel yön legacy anlamıyla (sensör tamponuna saat yönü dönüş)
  *       {@code JPEG_ORIENTATION}'a yazılır; vizör yüzeyi 90/270'de takaslı
- *       sabit boyuta alınır (SurfaceView dönüşümünün Camera2 karşılığı).</li>
+ *       sabit boyuta alınır (SurfaceView dönüşümünün Camera2 karşılığı).
+ *       Bu, vizörün tek dönüş noktasıdır; UI yüzeyi ayrıca döndürmez.
+ *       YUV/NV21 kareleri sensör yönündedir, canlı filtre overlay'i
+ *       {@code MainActivity}'de aynı değerle bir kez çevrilir.</li>
  *   <li>HAL pikseli döndürürken EXIF orientation etiketi de yazabildiği için
  *       teslim edilen JPEG'de etiket 1'e (NORMAL) çekilir; çift dönüş ve
  *       {@code ExifWriter} kopyasıyla ikinci dönüş engellenir.</li>

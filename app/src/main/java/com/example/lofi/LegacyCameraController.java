@@ -19,8 +19,12 @@ import java.util.List;
  * flaş/torç, dijital zoom, lens ve oran seçimi, oturum belirteci ve boyut
  * senkronu. Görüntü yönü otomatik hesaplanmaz; {@link Config} veya
  * {@link #setOrientationDegrees(int)} ile gelen manuel 0/90/180/270 değeri
- * vizöre ve JPEG'e aynen uygulanır. Arayüz {@code Aşama 1} Camera2
- * uygulamasına hazırdır.</p>
+ * vizöre ve JPEG'e aynen uygulanır. Vizör dönüşünün tek noktası HAL'dir:
+ * {@code setDisplayOrientation} önizleme yüzeyini döndürür, yüzeyin sabit
+ * boyutu da görüntülenen (90/270'de takaslı) biçimi bildirir; UI yüzeyi
+ * ayrıca döndürmez. {@code setRotation} yalnızca JPEG'e etikettir, vizöre
+ * ikinci dönüş uygulamaz. Arayüz {@code Aşama 1} Camera2 uygulamasına
+ * hazırdır.</p>
  *
  * <p>Yalnızca {@link CameraControls} yardımcıları (lens listesi, zoom,
  * flaş parametreleri) ve saf boyut seçimi ({@link SizeChooser}) kullanılır.</p>
@@ -57,6 +61,9 @@ final class LegacyCameraController implements CameraController {
 
     private CameraController.SizeWH currentPictureSize;
     private CameraController.SizeWH currentPreviewSize;
+    /** Yüzeye bildirilen son sabit boyut; yinelenen surfaceChanged döngüsünü keser. */
+    private int fixedSurfaceWidth;
+    private int fixedSurfaceHeight;
 
     /** 1.0 = dijital zoom yok. */
     private float zoomRatio = 1f;
@@ -79,6 +86,10 @@ final class LegacyCameraController implements CameraController {
         if (camera != null) return true;
         if (config == null) return false;
         storeConfig(config);
+        if (holder != surfaceHolder) {
+            fixedSurfaceWidth = 0;
+            fixedSurfaceHeight = 0;
+        }
         holder = surfaceHolder;
         this.listener = listener;
         return openInternal();
@@ -100,6 +111,8 @@ final class LegacyCameraController implements CameraController {
         camera = null;
         currentPreviewSize = null;
         currentPictureSize = null;
+        fixedSurfaceWidth = 0;
+        fixedSurfaceHeight = 0;
         if (cam != null) {
             // El feneri açık kaldıysa serbest bırakmadan önce söndür.
             turnOffTorch(cam);
@@ -184,6 +197,8 @@ final class LegacyCameraController implements CameraController {
      */
     private void configureCamera(Camera cam) {
         // Yön otomatik hesaplanmaz; manuel değer vizöre ve JPEG'e aynen gider.
+        // setDisplayOrientation yalnızca vizörü, setRotation yalnızca JPEG
+        // etiketini etkiler; aynı görüntüye iki dönüş yapılmaz.
         int orientation = orientationDegrees;
         try {
             cam.setDisplayOrientation(orientation);
@@ -411,6 +426,39 @@ final class LegacyCameraController implements CameraController {
         }
     }
 
+    /**
+     * Yüzeyin sabit boyutunu görüntülenen biçime bildirir (90/270'de takaslı).
+     * {@code setDisplayOrientation} dönüşü ancak yüzey boyutu dönüşmüş
+     * biçime uyarsa bazı HAL'lerde (örn. Xiaomi) devreye girer; boyut
+     * bildirilmezse yatay tampon dikey yüzeye dönüşsüz yerleştirilir.
+     * Aynı boyut ikinci kez bildirilmez; böylece surfaceChanged ->
+     * startPreview döngüsü oluşmaz. Bu çağrı piksel döndürmez, HAL'a
+     * beklenen yüzey geometrisini bildirir.
+     */
+    private void applyFixedSurfaceSize(CameraController.SizeWH previewSize) {
+        SurfaceHolder currentHolder = holder;
+        if (currentHolder == null || previewSize == null
+                || previewSize.width <= 0 || previewSize.height <= 0) {
+            return;
+        }
+        CameraController.SizeWH display =
+                SizeChooser.displaySize(previewSize, orientationDegrees);
+        if (display == null || display.width <= 0 || display.height <= 0) return;
+        if (display.width == fixedSurfaceWidth
+                && display.height == fixedSurfaceHeight) {
+            return;
+        }
+        fixedSurfaceWidth = display.width;
+        fixedSurfaceHeight = display.height;
+        try {
+            currentHolder.setFixedSize(display.width, display.height);
+        } catch (RuntimeException e) {
+            fixedSurfaceWidth = 0;
+            fixedSurfaceHeight = 0;
+            Log.w(TAG, "Vizör yüzeyi boyutu ayarlanamadı", e);
+        }
+    }
+
     /** JPEG yönünü ({@code setRotation}) açık kameraya yazar; vizör yönü başlangıçta uygulanır. */
     private void applyOrientationToCamera(Camera cam) {
         if (cam == null) return;
@@ -564,6 +612,7 @@ final class LegacyCameraController implements CameraController {
             Camera.Parameters params = cam.getParameters();
             currentPreviewSize = fromSize(params.getPreviewSize());
             currentPictureSize = fromSize(params.getPictureSize());
+            applyFixedSurfaceSize(currentPreviewSize);
             CameraControls.Ratio actual = CameraControls.ratioFor(params.getPictureSize());
             if (actual != null) {
                 ratioWidth = actual.width;
@@ -681,11 +730,13 @@ final class LegacyCameraController implements CameraController {
             return false;
         }
         // Vizör yönü her başlangıçta yeniden uygulanır (HAL sıfırlamasına karşı).
+        // Sıra: dönüş + görüntülenen yüzey boyutu, sonra yüzey/startPreview.
         try {
             cam.setDisplayOrientation(orientationDegrees);
         } catch (RuntimeException e) {
             Log.w(TAG, "Görüntü yönü ayarlanamadı", e);
         }
+        applyFixedSurfaceSize(currentPreviewSize);
         if (!previewRunning) {
             try {
                 cam.setPreviewDisplay(holder);

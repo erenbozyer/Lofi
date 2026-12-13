@@ -190,6 +190,8 @@ public class MainActivity extends Activity {
     private int filterBitmapIndex;
     private int filterSampleW;
     private int filterSampleH;
+    /** Örnek tamponlarının üretildiği yön; 90<->270 gibi aynı boyutlu değişimde yeniden tahsisi zorlar. */
+    private int filterSampleOrientationDegrees = -1;
     private int filterStep = 1;
     private long filterLastFrameAt;
     /** Tahsis edilemediği için yeniden denenmeyen örnek boyutu (0 = kayıt yok). */
@@ -216,7 +218,7 @@ public class MainActivity extends Activity {
     /** {@link SettingsStore} flaş anahtarı: auto / on / off / torch. */
     private String flashMode = SettingsStore.DEFAULT_FLASH_MODE;
     /** Kullanıcının seçtiği görüntü yönü (derece: 0/90/180/270); otomatik hesaplanmaz. */
-    private int orientationDegrees = SettingsStore.DEFAULT_ORIENTATION_DEGREES;
+    private volatile int orientationDegrees = SettingsStore.DEFAULT_ORIENTATION_DEGREES;
 
     /** Kamera ayarlarının kalıcı deposu; menü seçimleri buraya yazılır. */
     private SettingsStore settings;
@@ -1102,16 +1104,14 @@ public class MainActivity extends Activity {
         int screenWidth = Math.max(1, metrics.widthPixels);
         int screenHeight = Math.max(1, metrics.heightPixels);
 
-        // Yön otomatik hesaplanmaz; kullanıcının seçtiği değer kullanılır.
-        // 90/270: oran takas edilir (dik çerçeve, h/w = uzun/kısa).
-        // 0/180: oran olduğu gibi kullanılır (yatay çerçeve, h/w tersine döner).
-        int manualOrientation =
-                SettingsStore.normalizeOrientationDegrees(orientationDegrees);
-        boolean rotated = manualOrientation == 90 || manualOrientation == 270;
+        // Tek yön noktası HAL'dir (Legacy: setDisplayOrientation + takaslı
+        // yüzey boyutu; Camera2: takaslı yüzey boyutu). UI yüzeyi/oranı
+        // ayrıca takaslayıp ikinci kez döndürmez; bu metot yalnızca
+        // portrait ekran için dik çerçeveyi belirler. Çip değeri içeriğin
+        // dönüşünü seçer, çerçeve her çipte diktir. NV21 filtre overlay'i
+        // ayrıca örneklenirken çevrilir (bkz. downsampleNv21).
         if (previewFilterView != null) {
-            previewFilterView.setScaleType(rotated
-                    ? ImageView.ScaleType.CENTER_CROP
-                    : ImageView.ScaleType.FIT_CENTER);
+            previewFilterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
         }
 
         double frameRatio = aspectRatio != null ? aspectRatio.value : 4.0 / 3.0;
@@ -1120,7 +1120,7 @@ public class MainActivity extends Activity {
             double actual = CameraController.SizeWH.aspectOf(picture.width, picture.height);
             if (actual > 0) frameRatio = actual;
         }
-        if (!rotated && frameRatio > 0) frameRatio = 1.0 / frameRatio;
+        // frameRatio uzun/kısa (>=1); dik çerçevede h/w olarak kullanılır.
 
         int frameWidth = screenWidth;
         int frameHeight = (int) Math.round(screenWidth * frameRatio);
@@ -1134,9 +1134,8 @@ public class MainActivity extends Activity {
                 ? CameraController.SizeWH.aspectOf(previewSize.width, previewSize.height)
                 : frameRatio;
         if (previewRatio <= 0) previewRatio = frameRatio;
-        if (!rotated && previewSize != null && previewRatio > 0) {
-            previewRatio = 1.0 / previewRatio;
-        }
+        // previewRatio uzun/kısa (>=1): dik holder'da h/w. Yön burada
+        // takaslanmaz; takaslı yüzey boyutu HAL katmanındadır.
 
         int holderWidth = frameWidth;
         int holderHeight = (int) Math.round(frameWidth * previewRatio);
@@ -1823,7 +1822,8 @@ public class MainActivity extends Activity {
         final int ow = filterSampleW;
         final int oh = filterSampleH;
         final byte[] samples = filterSamples;
-        downsampleNv21(data, width, height, filterStep, samples, ow, oh);
+        downsampleNv21(data, width, height, filterStep, samples, ow, oh,
+                SettingsStore.normalizeOrientationDegrees(orientationDegrees));
 
         final int[] pixels = filterPixels;
         final Bitmap target = filterBitmaps[filterBitmapIndex];
@@ -1871,11 +1871,20 @@ public class MainActivity extends Activity {
             final int maxSide = filterEffectiveMaxSide;
             int step = (int) Math.ceil(Math.max(w, h) / (double) maxSide);
             if (step < 1) step = 1;
-            final int ow = (w + step - 1) / step;
-            final int oh = (h + step - 1) / step;
+            // NV21 sensör yönündedir; overlay örnekleri görüntülenen yöne
+            // çevrilir (90/270'de boyutlar takaslanır). HAL'a bu boyut
+            // verilmez, yalnızca overlay tamponları bununla hazırlanır.
+            final int orientation =
+                    SettingsStore.normalizeOrientationDegrees(orientationDegrees);
+            CameraController.SizeWH sampleSize =
+                    SizeChooser.orientedSampleSize(w, h, step, orientation);
+            if (sampleSize == null) return false;
+            final int ow = sampleSize.width;
+            final int oh = sampleSize.height;
             if (ow <= 0 || oh <= 0) return false;
 
             if (ow == filterSampleW && oh == filterSampleH
+                    && orientation == filterSampleOrientationDegrees
                     && filterSamples != null && filterPixels != null
                     && filterBitmaps[0] != null && filterBitmaps[1] != null) {
                 return true;
@@ -1909,6 +1918,7 @@ public class MainActivity extends Activity {
             filterBitmapIndex = 0;
             filterSampleW = ow;
             filterSampleH = oh;
+            filterSampleOrientationDegrees = orientation;
             filterStep = step;
             filterAllocFailedW = 0;
             filterAllocFailedH = 0;
@@ -1920,22 +1930,36 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    /** NV21 karesinden her {@code step} pikselde bir Y, V, U örneği alır. */
+    /**
+     * NV21 karesinden her {@code step} pikselde bir Y, V, U örneği alır ve
+     * örneği görüntülenen yöne çevirir. NV21 kareleri sensör yönündedir
+     * ({@code setDisplayOrientation} geri çağrı verisini döndürmez); bu
+     * dönüş, HAL'ın vizör yüzeyine uyguladığı dönüşün overlay karşılığıdır
+     * ve yüzeyden ayrı ikinci bir yüzey dönüşü değildir. 90/270'de çıktı
+     * boyutları takaslıdır ({@code ow}/{@code oh} öyle hazırlanır).
+     */
     private static void downsampleNv21(byte[] data, int w, int h, int step,
-                                       byte[] out, int ow, int oh) {
+                                       byte[] out, int ow, int oh,
+                                       int orientationDegrees) {
         final int plane = ow * oh;
         final int vBase = plane;
         final int uBase = plane * 2;
         final int chromaBase = w * h;
+        final int srcSampleW = (w + step - 1) / step;
+        final int srcSampleH = (h + step - 1) / step;
         for (int oy = 0; oy < oh; oy++) {
-            final int sy = oy * step;
-            final int srcYRow = sy * w;
-            final int srcCRow = chromaBase + (sy >> 1) * w;
             final int dstRow = oy * ow;
             for (int ox = 0; ox < ow; ox++) {
-                final int sx = ox * step;
-                out[dstRow + ox] = data[srcYRow + sx];
-                final int c = srcCRow + (sx & ~1);
+                final int sampleX = SizeChooser.sourceSampleX(
+                        ox, oy, srcSampleW, srcSampleH, orientationDegrees);
+                final int sampleY = SizeChooser.sourceSampleY(
+                        ox, oy, srcSampleW, srcSampleH, orientationDegrees);
+                int sx = sampleX * step;
+                int sy = sampleY * step;
+                if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1;
+                if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1;
+                final int c = chromaBase + (sy >> 1) * w + (sx & ~1);
+                out[dstRow + ox] = data[sy * w + sx];
                 out[vBase + dstRow + ox] = data[c];
                 out[uBase + dstRow + ox] = data[c + 1];
             }

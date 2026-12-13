@@ -20,7 +20,19 @@ import java.util.List;
  * <p>Görüntü yönü otomatik hesaplanmaz; kullanıcı {@link Config} veya
  * {@link #setOrientationDegrees(int)} ile 0/90/180/270 değerlerinden birini
  * manuel seçer. Aynı değer vizöre ({@code setDisplayOrientation}) ve JPEG'e
- * ({@code Camera.Parameters.setRotation}) uygulanır.</p>
+ * ({@code Camera.Parameters.setRotation}) uygulanır; bu iki çağrı aynı
+ * görüntüye iki kez dönüş uygulamaz, çünkü hedefleri ayrıdır (vizör
+ * yüzeyi ve JPEG etiketi). Varsayılan 90, tipik arka sensörde
+ * ({@code CameraInfo.orientation} = 90) dikey ekranda dik görüntü veren
+ * değerdir; ön kamera gibi farklı sensör yönünde dik görünmesi için
+ * kullanıcı çipten uygun değeri seçer.</p>
+ *
+ * <p>Tek yön ilkesi: görüntüyü yalnızca HAL döndürür. Legacy'de HAL,
+ * {@code setDisplayOrientation} + takaslı yüzey sabit boyutu; Camera2'de
+ * takaslı yüzey sabit boyutu ve JPEG'de {@code JPEG_ORIENTATION}'dır.
+ * UI yüzeyi yeniden döndürmez, yalnızca çerçeveyi belirler. NV21
+ * önizleme kareleri HAL tarafından döndürülmez (sensör yönündedir);
+ * canlı filtre overlay'i bu yüzden aynı değerle bir kez çevrilir.</p>
  */
 interface CameraController {
 

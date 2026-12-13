@@ -15,7 +15,11 @@ import java.util.List;
  * Yönlü overload'lar 90/270'de boyutları karşılaştırma için geçici olarak
  * takaslar ve hedefi tersine çevirir; tolerans uzun/kısa oranında ölçülür
  * (0.02/0.10 her yönde aynı anlamdadır) ve dönen boyut her zaman listedeki
- * orijinal hâlidir, takaslı hâli değildir.</p>
+ * orijinal hâlidir, takaslı hâli değildir. NV21 filtresi overlay'i için
+ * {@link #orientedSampleSize} ve {@link #sourceSampleX} dönüşü ayrıca
+ * burada saf (JVM'de test edilebilir) tutulur; bu dönüş HAL'a değil,
+ * sensör yönlü NV21 tamponunu görüntülenen yöne çeviren tek overlay
+ * dönüşüdür.</p>
  */
 final class SizeChooser {
 
@@ -52,6 +56,58 @@ final class SizeChooser {
         if (size == null) return null;
         return isRotatedOrientation(orientationDegrees)
                 ? new CameraController.SizeWH(size.height, size.width) : size;
+    }
+
+    /**
+     * NV21 örnek ızgarasının görüntülenen boyutu: önce {@code step} ile
+     * indirgenir, sonra 90/270'de takas edilir. Yalnızca overlay örnek
+     * tamponu boyutunu belirler; HAL'a boyut olarak verilmez.
+     */
+    static CameraController.SizeWH orientedSampleSize(int width, int height,
+                                                      int step,
+                                                      int orientationDegrees) {
+        if (width <= 0 || height <= 0) return null;
+        int s = step < 1 ? 1 : step;
+        int sampleW = (width + s - 1) / s;
+        int sampleH = (height + s - 1) / s;
+        return displaySize(new CameraController.SizeWH(sampleW, sampleH),
+                orientationDegrees);
+    }
+
+    /**
+     * Görüntülenen örnek {@code (outX,outY)} hücresinin kaynak (sensör)
+     * örnek {@code x} konumu. Dönüş, {@code setDisplayOrientation} /
+     * EXIF 6 geleneğindeki saat yönü dönüşüdür: 90'da kaynak görüntünün
+     * sol kenarı görüntülenen görüntünün üst kenarı olur. Geçersiz derece
+     * 0 sayılır. {@link #sourceSampleY} ile birlikte kullanılır.
+     */
+    static int sourceSampleX(int outX, int outY, int srcSampleW, int srcSampleH,
+                             int orientationDegrees) {
+        switch (orientationDegrees) {
+            case 90:
+                return outY;
+            case 180:
+                return srcSampleW - 1 - outX;
+            case 270:
+                return srcSampleW - 1 - outY;
+            default:
+                return outX;
+        }
+    }
+
+    /** {@link #sourceSampleX} karşılığı {@code y} konumu. */
+    static int sourceSampleY(int outX, int outY, int srcSampleW, int srcSampleH,
+                             int orientationDegrees) {
+        switch (orientationDegrees) {
+            case 90:
+                return srcSampleH - 1 - outX;
+            case 180:
+                return srcSampleH - 1 - outY;
+            case 270:
+                return outX;
+            default:
+                return outY;
+        }
     }
 
     /** Görüntülenen genişlik / yükseklik (işaretli); geçersiz boyutta 0. */
