@@ -10,6 +10,7 @@ Yeni bir kayıt: en üste eklenir, commit mesajı `[skip ci]` içeriyorsa dökü
 
 | Tarih | Commit | Değişiklik (kısa) | Döküman |
 |---|---|---|---|
+| 2026-12-13 | `d5574ff` | Canlı efekt: yarı saydam overlay, 1080 px, açık/kapalı ayarı | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-13 | `c302951` | Vizör yönü: NV21 filtre dönüşü + Legacy sabit yüzey boyutu | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-13 | `1cf64bc` | Dalga 2: WB LUT katlama, OS thumbnail, binary LUT (~1,65 MB) | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-13 | `e595fcb` | Build düzeltmesi: FilmPicker ileri referans | — bugfix |
