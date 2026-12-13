@@ -113,6 +113,9 @@ public class FilmPickerActivity extends Activity {
     private LinearLayout metaRow;
     private FilmAdapter adapter;
 
+    private String query = "";
+    private String queryLower = "";
+
     private final Handler searchHandler = new Handler(Looper.getMainLooper());
     private final Runnable searchDebounce = () -> {
         CharSequence text = search != null ? search.getText() : null;
@@ -120,9 +123,6 @@ public class FilmPickerActivity extends Activity {
         queryLower = query.toLowerCase(Locale.ROOT);
         applyFilters(true);
     };
-
-    private String query = "";
-    private String queryLower = "";
     private String currentName;
     private String currentSource;
     private boolean loading = true;
