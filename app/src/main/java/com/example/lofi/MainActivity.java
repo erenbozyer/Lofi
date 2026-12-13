@@ -71,11 +71,12 @@ public class MainActivity extends Activity {
     private static final long SEED_FACTOR = 1000003L;
 
     /** Önizleme karesinin işlenecek en uzun kenarı için üst sınırlar. */
+    private static final int FILTER_MAX_SIDE_CAP = 1080;
     private static final int FILTER_MAX_SIDE_HIGH = 720;
     private static final int FILTER_MAX_SIDE_LOW = 480;
     /** Önizleme filtresi için kare aralığı (~20 fps); yavaş cihazda kare atlanır. */
     private static final long FILTER_FRAME_INTERVAL_MS = 50L;
-    /** 720 örnekte kare maliyeti EMA'sı bu eşiği aşarsa 480'e kalıcı düşülür. */
+    /** Örnek kare maliyeti EMA'sı bu eşiği aşarsa sınır kademeli düşürülür. */
     private static final float FILTER_SLOW_EMA_MS = 40f;
     private static final int FILTER_SLOW_FRAMES_TO_DOWNGRADE = 3;
 
@@ -198,8 +199,9 @@ public class MainActivity extends Activity {
     private int filterAllocFailedW;
     private int filterAllocFailedH;
     /**
-     * O anki örnek uzun kenar sınırı. Açılışta cihaz kapasitesine göre seçilir;
-     * kare maliyeti artarsa önizleme iş parçacığı bunu 480'e düşürür, yeniden
+     * O anki örnek uzun kenar sınırı. Açılışta cihaz kapasitesine göre seçilir
+     * (≤1080; düşük kapasitede 720/480); kare maliyeti artarsa önizleme iş
+     * parçacığı bunu kademeli olarak 720'ye, oradan da 480'e düşürür, yeniden
      * tahsis bir sonraki karede önizleme geri çağrı iş parçacığında olur.
      */
     private volatile int filterEffectiveMaxSide = FILTER_MAX_SIDE_LOW;
@@ -219,6 +221,9 @@ public class MainActivity extends Activity {
     private String flashMode = SettingsStore.DEFAULT_FLASH_MODE;
     /** Kullanıcının seçtiği görüntü yönü (derece: 0/90/180/270); otomatik hesaplanmaz. */
     private volatile int orientationDegrees = SettingsStore.DEFAULT_ORIENTATION_DEGREES;
+    /** Canlı film efekti overlay'i açık mı? Kapalıyken ham keskin vizör görünür. */
+    private volatile boolean livePreviewEnabled =
+            SettingsStore.DEFAULT_LIVE_PREVIEW_ENABLED;
 
     /** Kamera ayarlarının kalıcı deposu; menü seçimleri buraya yazılır. */
     private SettingsStore settings;
@@ -281,9 +286,12 @@ public class MainActivity extends Activity {
         });
         previewHolder.addView(preview, new FrameLayout.LayoutParams(MP, MP));
 
-        // Vizörün üstünde, yalnızca işlenmiş kare hazırken görünen film katmanı.
+        // Vizörün üstünde yarı saydam film katmanı: örnek düşük çözünürlüklü
+        // olduğu için tam opak olursa keskin SurfaceView'ı kapatıp
+        // pikselleştirir; alfa ile ham vizör altından görünür, ton üstte kalır.
         previewFilterView = new ImageView(this);
         previewFilterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        previewFilterView.setAlpha(livePreviewAlpha());
         previewFilterView.setContentDescription(getString(R.string.preview_filter_description));
         previewFilterView.setVisibility(View.GONE);
         previewHolder.addView(previewFilterView, new FrameLayout.LayoutParams(MP, MP));
@@ -330,6 +338,7 @@ public class MainActivity extends Activity {
         shutterSoundEnabled = settings.isShutterSoundEnabled();
         flashMode = settings.getFlashMode();
         orientationDegrees = settings.getOrientationDegrees();
+        livePreviewEnabled = settings.isLivePreviewEnabled();
     }
 
     private static String aspectRatioKey(CameraControls.Ratio ratio) {
@@ -1480,6 +1489,20 @@ public class MainActivity extends Activity {
         box.addView(settingsRow(R.string.camera_setting_sound,
                 chipRow(soundChips), false));
 
+        List<TextView> livePreviewChips = new ArrayList<>();
+        livePreviewChips.add(menuChip(getString(R.string.camera_option_on),
+                livePreviewEnabled, true, () -> {
+                    setLivePreviewEnabled(true);
+                    fillCameraMenu();
+                }));
+        livePreviewChips.add(menuChip(getString(R.string.camera_option_off),
+                !livePreviewEnabled, true, () -> {
+                    setLivePreviewEnabled(false);
+                    fillCameraMenu();
+                }));
+        box.addView(settingsRow(R.string.camera_setting_live_preview,
+                chipRow(livePreviewChips), false));
+
         return box;
     }
 
@@ -1650,6 +1673,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Canlı efekti kaydeder; kapalıyken overlay'i hemen gizler, açıkken alfasını uygular. */
+    private void setLivePreviewEnabled(boolean enabled) {
+        livePreviewEnabled = enabled;
+        if (settings != null) settings.setLivePreviewEnabled(enabled);
+        if (!enabled) {
+            detachPreviewFilter();
+        } else if (previewFilterView != null) {
+            previewFilterView.animate().cancel();
+            previewFilterView.setAlpha(livePreviewAlpha());
+        }
+    }
+
+    /** Canlı efekt katmanı alfası; ham vizörün üstünde film tonu yoğunluğu. */
+    private float livePreviewAlpha() {
+        if (settings != null) return settings.getLivePreviewAlpha();
+        return SettingsStore.DEFAULT_LIVE_PREVIEW_ALPHA_PERCENT / 100f;
+    }
+
     // ------------------------------------------------------------------
     // Zamanlayıcı
     // ------------------------------------------------------------------
@@ -1802,6 +1843,7 @@ public class MainActivity extends Activity {
     private void onPreviewFrame(byte[] data, int width, int height) {
         if (data == null || width <= 0 || height <= 0) return;
         if (controller == null || !controller.isOpen() || !controller.isPreviewRunning()) return;
+        if (!livePreviewEnabled) return;
         if (busy) {
             // Çekim/kayıt sırasında CPU'yu lab hattına bırak; vizör canlı kalsın.
             if (previewFilterView != null
@@ -1842,8 +1884,10 @@ public class MainActivity extends Activity {
 
     /**
      * Cihaz kapasitesine göre başlangıç örnek sınırını seçer. Düşük RAM'li
-     * cihazlar 480'de kalır; diğerleri en fazla 720 kullanır (kare maliyeti
-     * artarsa çalışma sırasında 480'e düşülür).
+     * cihazlar 480'de kalır, orta kapasiteliler 720 kullanır; diğerleri
+     * en fazla 1080 kullanır. Gerçek örnek adımı önizleme uzun kenarından
+     * türetilir ({@link #ensureFilterSamples}); kare maliyeti artarsa sınır
+     * çalışma sırasında kademeli olarak 720'ye, oradan 480'e düşülür.
      */
     private int preferredFilterMaxSide() {
         try {
@@ -1854,20 +1898,23 @@ public class MainActivity extends Activity {
                 if (lowRam || manager.getMemoryClass() < 192) {
                     return FILTER_MAX_SIDE_LOW;
                 }
+                if (manager.getMemoryClass() < 256) {
+                    return FILTER_MAX_SIDE_HIGH;
+                }
             }
         } catch (RuntimeException e) {
             Log.w(TAG, "Önizleme örnek sınırı belirlenemedi", e);
         }
-        return FILTER_MAX_SIDE_HIGH;
+        return FILTER_MAX_SIDE_CAP;
     }
 
     /**
      * Kare boyutuna ve o anki örnek sınırına göre örnek tamponlarını hazırlar.
      * Boyut değiştiyse (veya maliyet nedeniyle sınır düştüyse) eski kare
-     * gizlenir; bellek ayrılamazsa önce 480 denenir, aynı boyutta tekrarlanmaz.
+     * gizlenir; bellek ayrılamazsa sınır kademeli düşürülür, aynı boyutta tekrarlanmaz.
      */
     private boolean ensureFilterSamples(int w, int h) {
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < 3; attempt++) {
             final int maxSide = filterEffectiveMaxSide;
             int step = (int) Math.ceil(Math.max(w, h) / (double) maxSide);
             if (step < 1) step = 1;
@@ -1904,6 +1951,10 @@ public class MainActivity extends Activity {
                 Log.w(TAG, "Önizleme karesi için bellek ayrılamadı", e);
                 filterAllocFailedW = ow;
                 filterAllocFailedH = oh;
+                if (maxSide > FILTER_MAX_SIDE_HIGH) {
+                    filterEffectiveMaxSide = FILTER_MAX_SIDE_HIGH;
+                    continue;
+                }
                 if (maxSide > FILTER_MAX_SIDE_LOW) {
                     filterEffectiveMaxSide = FILTER_MAX_SIDE_LOW;
                     continue;
@@ -1967,9 +2018,10 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Kare maliyetini izler. 720 örnekte EMA üst üste yavaşsa sınırı 480'e
-     * düşürür; tamponların yeniden tahsisini sonraki kare yapar. Yalnızca
-     * {@code preview-filter} iş parçacığından çağrılır.
+     * Kare maliyetini izler. EMA üst üste yavaşsa sınır önce 720'ye, orada
+     * da yavaşsa 480'e kalıcı düşürülür; tamponların yeniden tahsisini
+     * sonraki kare yapar. Yalnızca {@code preview-filter} iş parçacığından
+     * çağrılır.
      */
     private void noteFilterFrameCost(long elapsedMs, int longestSide) {
         if (longestSide <= FILTER_MAX_SIDE_LOW) return;
@@ -1981,9 +2033,14 @@ public class MainActivity extends Activity {
         }
         if (filterCostEmaMs > FILTER_SLOW_EMA_MS) {
             if (++filterSlowStreak >= FILTER_SLOW_FRAMES_TO_DOWNGRADE) {
-                filterEffectiveMaxSide = FILTER_MAX_SIDE_LOW;
+                int reduced = filterEffectiveMaxSide > FILTER_MAX_SIDE_HIGH
+                        ? FILTER_MAX_SIDE_HIGH : FILTER_MAX_SIDE_LOW;
+                filterEffectiveMaxSide = reduced;
                 filterSlowStreak = 0;
-                Log.i(TAG, "Önizleme karesi pahalı; örnek sınırı 480'e düştü");
+                // Yeni çözünürlük taze ölçülmeli; eski EMA ikinci düşüşü tetiklemesin.
+                filterCostPrimed = false;
+                filterCostEmaMs = 0f;
+                Log.i(TAG, "Önizleme karesi pahalı; örnek sınırı " + reduced + "'e düştü");
             }
         } else {
             filterSlowStreak = 0;
@@ -2017,17 +2074,20 @@ public class MainActivity extends Activity {
 
     private void showPreviewFilter(Bitmap bitmap) {
         if (previewFilterView == null || bitmap == null) return;
+        if (!livePreviewEnabled) return;
         previewFilterView.setImageBitmap(bitmap);
         if (previewFilterView.getVisibility() == View.VISIBLE) return;
+        // Tam opaklığa değil ayardaki alfaya açıl: örnek düşük çözünürlüklü
+        // olsa da keskin ham vizör altından görünür, pikselleşme olmaz.
         previewFilterView.setAlpha(0f);
         previewFilterView.setVisibility(View.VISIBLE);
-        previewFilterView.animate().alpha(1f).setDuration(180).start();
+        previewFilterView.animate().alpha(livePreviewAlpha()).setDuration(180).start();
     }
 
     private void hidePreviewFilter() {
         if (previewFilterView == null) return;
         previewFilterView.animate().cancel();
-        previewFilterView.setAlpha(1f);
+        previewFilterView.setAlpha(livePreviewAlpha());
         previewFilterView.setImageBitmap(null);
         previewFilterView.setVisibility(View.GONE);
     }

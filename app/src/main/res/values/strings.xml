@@ -125,6 +125,7 @@
     <string name="camera_setting_jpeg">JPEG kalitesi</string>
     <string name="camera_setting_grid">Izgara</string>
     <string name="camera_setting_sound">Deklanşör sesi</string>
+    <string name="camera_setting_live_preview">Canlı efekt</string>
     <string name="camera_jpeg_85">85</string>
     <string name="camera_jpeg_95">95</string>
     <string name="camera_grid_3x3">3×3</string>

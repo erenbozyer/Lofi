@@ -43,6 +43,13 @@ final class SettingsStore {
     /** Deneysel RAW (DNG) çekim (Aşama 4); varsayılan kapalı. */
     static final boolean DEFAULT_RAW_CAPTURE_ENABLED = false;
 
+    /** Canlı önizleme efekti (vizör overlay'i); varsayılan açık. */
+    static final boolean DEFAULT_LIVE_PREVIEW_ENABLED = true;
+    /** Canlı efekt yoğunluğu (yüzde); ham keskin vizörün üstünde film tonu. */
+    static final int DEFAULT_LIVE_PREVIEW_ALPHA_PERCENT = 40;
+    static final int MIN_LIVE_PREVIEW_ALPHA_PERCENT = 35;
+    static final int MAX_LIVE_PREVIEW_ALPHA_PERCENT = 45;
+
     private static final String KEY_LENS_ID = "lens_id";
     private static final String KEY_ASPECT_RATIO = "aspect_ratio";
     private static final String KEY_TIMER_SECONDS = "timer_seconds";
@@ -54,6 +61,8 @@ final class SettingsStore {
     private static final String KEY_CAMERA_API = "camera_api";
     private static final String KEY_BURST_FRAMES = "burst_frames";
     private static final String KEY_RAW_CAPTURE = "raw_capture";
+    private static final String KEY_LIVE_PREVIEW = "live_preview_effect";
+    private static final String KEY_LIVE_PREVIEW_ALPHA = "live_preview_alpha_percent";
 
     private static final String[] ASPECT_RATIOS = { "4:3", "16:9", "1:1", "3:2" };
     private static final int[] TIMERS = { 0, 3, 10 };
@@ -280,6 +289,56 @@ final class SettingsStore {
 
     void setRawCaptureEnabled(boolean enabled) {
         prefs.edit().putBoolean(KEY_RAW_CAPTURE, enabled).apply();
+    }
+
+    // ------------------------------------------------------------------
+    // Canlı önizleme efekti
+    // ------------------------------------------------------------------
+
+    /** Canlı efekt overlay'i etkin mi? Varsayılan açık; bozuk değer açığa döner. */
+    boolean isLivePreviewEnabled() {
+        try {
+            return prefs.getBoolean(KEY_LIVE_PREVIEW, DEFAULT_LIVE_PREVIEW_ENABLED);
+        } catch (ClassCastException e) {
+            return DEFAULT_LIVE_PREVIEW_ENABLED;
+        }
+    }
+
+    void setLivePreviewEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_LIVE_PREVIEW, enabled).apply();
+    }
+
+    /** 35..45 aralığında canlı efekt yoğunluğu yüzdesi; bozuk değer varsayılana döner. */
+    int getLivePreviewAlphaPercent() {
+        int value;
+        try {
+            value = prefs.getInt(KEY_LIVE_PREVIEW_ALPHA,
+                    DEFAULT_LIVE_PREVIEW_ALPHA_PERCENT);
+        } catch (ClassCastException e) {
+            return DEFAULT_LIVE_PREVIEW_ALPHA_PERCENT;
+        }
+        return normalizeLivePreviewAlphaPercent(value);
+    }
+
+    void setLivePreviewAlphaPercent(int percent) {
+        prefs.edit().putInt(KEY_LIVE_PREVIEW_ALPHA,
+                normalizeLivePreviewAlphaPercent(percent)).apply();
+    }
+
+    /** 0.35..0.45 aralığında canlı efekt katmanı alfası. */
+    float getLivePreviewAlpha() {
+        return getLivePreviewAlphaPercent() / 100f;
+    }
+
+    /** Aralık dışı yoğunluğu 35..45 aralığına kenetler. */
+    static int normalizeLivePreviewAlphaPercent(int percent) {
+        if (percent < MIN_LIVE_PREVIEW_ALPHA_PERCENT) {
+            return MIN_LIVE_PREVIEW_ALPHA_PERCENT;
+        }
+        if (percent > MAX_LIVE_PREVIEW_ALPHA_PERCENT) {
+            return MAX_LIVE_PREVIEW_ALPHA_PERCENT;
+        }
+        return percent;
     }
 
     // ------------------------------------------------------------------

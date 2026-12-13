@@ -13,7 +13,7 @@ import com.example.lofi.engine.WhiteBalance;
  * ayrımı, hue, 3B LUT, fade, gölge/vurgu tonu ve vignette aşamalarını
  * uygulamak. Sıra {@link com.example.lofi.engine.FilmEngine} ile aynıdır
  * (WB → ton → efekt); gerçek zamanlı kaldığı için gren, halation, bloom
- * ve denoise atlanır. Örnek çözünürlükte (≤720) hafif bir luma unsharp
+ * ve denoise atlanır. Örnek çözünürlükte (≤1080) hafif bir luma unsharp
  * uygulanır; tam çözünürlükte ek geçiş yoktur.</p>
  *
  * <p>Tüm ağır işler {@link #prepare(FilmLibrary.Entry, FilmLibrary)} ve
