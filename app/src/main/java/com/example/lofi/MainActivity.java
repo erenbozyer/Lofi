@@ -2,7 +2,6 @@ package com.example.lofi;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -12,7 +11,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -22,9 +20,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.text.format.DateUtils;
@@ -42,7 +38,6 @@ import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
@@ -69,16 +64,6 @@ public class MainActivity extends Activity {
     private static final int REQ_FILM_PICKER = 8;
     private static final String DEFAULT_FILM = "Kodak Portra 400";
     private static final long SEED_FACTOR = 1000003L;
-
-    /** Önizleme karesinin işlenecek en uzun kenarı için üst sınırlar. */
-    private static final int FILTER_MAX_SIDE_CAP = 1080;
-    private static final int FILTER_MAX_SIDE_HIGH = 720;
-    private static final int FILTER_MAX_SIDE_LOW = 480;
-    /** Önizleme filtresi için kare aralığı (~20 fps); yavaş cihazda kare atlanır. */
-    private static final long FILTER_FRAME_INTERVAL_MS = 50L;
-    /** Örnek kare maliyeti EMA'sı bu eşiği aşarsa sınır kademeli düşürülür. */
-    private static final float FILTER_SLOW_EMA_MS = 40f;
-    private static final int FILTER_SLOW_FRAMES_TO_DOWNGRADE = 3;
 
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -114,7 +99,7 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPreviewWillStop() {
-            MainActivity.this.detachPreviewFilter();
+            // Canlı efekt overlay'i kaldırıldı; duracak bir katman yok.
         }
     };
 
@@ -141,7 +126,6 @@ public class MainActivity extends Activity {
 
     private FrameLayout previewFrame;
     private FrameLayout previewHolder;
-    private ImageView previewFilterView;
     private View gridOverlay;
     private LinearLayout countdownOverlay;
     private TextView countdownNumber;
@@ -171,44 +155,9 @@ public class MainActivity extends Activity {
                 if (cameraMenu != null && cameraMenu.isShowing()) fillCameraMenu();
             });
 
-    // ------------------------------------------------------------------
-    // Canlı film önizlemesi (PreviewFilter + tek iş parçacığı)
-    // ------------------------------------------------------------------
-    private final PreviewFilter previewFilter = new PreviewFilter();
-    private HandlerThread filterThread;
-    private Handler filterHandler;
-    /** Bir kare işlenirken yeni kare alınmaz; gecikmede kare atlanır. */
-    private volatile boolean filterInFlight;
-    /** Film/oran değişiminde artar; eski karelerin ekrana dönmesini engeller. */
-    private volatile int filterGeneration;
-    /** Her film hazırlama isteğinde artar; eski istek sonucu yok sayılır. */
-    private volatile int filterPrepareId;
-    private volatile boolean filterPrepared;
-    /** İşlenecek kare: Y, V, U düzlemleri art arda. */
-    private byte[] filterSamples;
-    private int[] filterPixels;
-    private final Bitmap[] filterBitmaps = new Bitmap[2];
-    private int filterBitmapIndex;
-    private int filterSampleW;
-    private int filterSampleH;
-    /** Örnek tamponlarının üretildiği yön; 90<->270 gibi aynı boyutlu değişimde yeniden tahsisi zorlar. */
-    private int filterSampleOrientationDegrees = -1;
-    private int filterStep = 1;
-    private long filterLastFrameAt;
-    /** Tahsis edilemediği için yeniden denenmeyen örnek boyutu (0 = kayıt yok). */
-    private int filterAllocFailedW;
-    private int filterAllocFailedH;
-    /**
-     * O anki örnek uzun kenar sınırı. Açılışta cihaz kapasitesine göre seçilir
-     * (≤1080; düşük kapasitede 720/480); kare maliyeti artarsa önizleme iş
-     * parçacığı bunu kademeli olarak 720'ye, oradan da 480'e düşürür, yeniden
-     * tahsis bir sonraki karede önizleme geri çağrı iş parçacığında olur.
-     */
-    private volatile int filterEffectiveMaxSide = FILTER_MAX_SIDE_LOW;
-    // Aşağıdakilere yalnızca preview-filter iş parçacığı dokunur.
-    private float filterCostEmaMs;
-    private boolean filterCostPrimed;
-    private int filterSlowStreak;
+    // Canlı film efekti overlay'i kaldırıldı: vizör yalnızca ham
+    // SurfaceView görüntüsüdür (çift görüntü/ghosting riski yok).
+    // Çekim hattı (ShotProcessor/Developer/FilmEngine) aynen çalışır.
 
     /** 1.0 = dijital zoom yok. */
     private float zoomRatio = 1f;
@@ -221,9 +170,6 @@ public class MainActivity extends Activity {
     private String flashMode = SettingsStore.DEFAULT_FLASH_MODE;
     /** Kullanıcının seçtiği görüntü yönü (derece: 0/90/180/270); otomatik hesaplanmaz. */
     private volatile int orientationDegrees = SettingsStore.DEFAULT_ORIENTATION_DEGREES;
-    /** Canlı film efekti overlay'i açık mı? Kapalıyken ham keskin vizör görünür. */
-    private volatile boolean livePreviewEnabled =
-            SettingsStore.DEFAULT_LIVE_PREVIEW_ENABLED;
 
     /** Kamera ayarlarının kalıcı deposu; menü seçimleri buraya yazılır. */
     private SettingsStore settings;
@@ -247,7 +193,6 @@ public class MainActivity extends Activity {
         // Depolama izni yoksa açılışta oynatma deneme sayacını yakmasın;
         // izin sonucu dönünce aşağıda yeniden tetiklenir.
         if (hasStoragePermission()) PublishQueue.scheduleReplay(this);
-        filterEffectiveMaxSide = preferredFilterMaxSide();
 
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -258,10 +203,6 @@ public class MainActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(c(R.color.lofi_bg));
-
-        filterThread = new HandlerThread("preview-filter");
-        filterThread.start();
-        filterHandler = new Handler(filterThread.getLooper());
 
         previewFrame = new FrameLayout(this);
         previewHolder = new FrameLayout(this);
@@ -285,16 +226,6 @@ public class MainActivity extends Activity {
             }
         });
         previewHolder.addView(preview, new FrameLayout.LayoutParams(MP, MP));
-
-        // Vizörün üstünde yarı saydam film katmanı: örnek düşük çözünürlüklü
-        // olduğu için tam opak olursa keskin SurfaceView'ı kapatıp
-        // pikselleştirir; alfa ile ham vizör altından görünür, ton üstte kalır.
-        previewFilterView = new ImageView(this);
-        previewFilterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        previewFilterView.setAlpha(livePreviewAlpha());
-        previewFilterView.setContentDescription(getString(R.string.preview_filter_description));
-        previewFilterView.setVisibility(View.GONE);
-        previewHolder.addView(previewFilterView, new FrameLayout.LayoutParams(MP, MP));
 
         gridOverlay = new GridOverlay();
         gridOverlay.setVisibility(gridEnabled ? View.VISIBLE : View.GONE);
@@ -338,7 +269,6 @@ public class MainActivity extends Activity {
         shutterSoundEnabled = settings.isShutterSoundEnabled();
         flashMode = settings.getFlashMode();
         orientationDegrees = settings.getOrientationDegrees();
-        livePreviewEnabled = settings.isLivePreviewEnabled();
     }
 
     private static String aspectRatioKey(CameraControls.Ratio ratio) {
@@ -701,7 +631,6 @@ public class MainActivity extends Activity {
     }
 
     private void updateFilmInfo() {
-        preparePreviewFilter();
         if (recipe == null) {
             filmName.setText(R.string.film_loading);
             sourceChip.setText(R.string.source_unknown);
@@ -961,7 +890,6 @@ public class MainActivity extends Activity {
      */
     private void fallbackToLegacyController() {
         settings.setCameraApi(SettingsStore.CAMERA_API_LEGACY);
-        detachPreviewFilter();
         zoomRatio = 1f;
         try {
             controller.release();
@@ -1014,7 +942,6 @@ public class MainActivity extends Activity {
         int normalized = SettingsStore.normalizeOrientationDegrees(degrees);
         orientationDegrees = normalized;
         settings.setOrientationDegrees(normalized);
-        detachPreviewFilter();
         if (controller != null) controller.setOrientationDegrees(normalized);
         updatePreviewLayout();
         if (controller != null && controller.isOpen()) restartPreview();
@@ -1038,7 +965,6 @@ public class MainActivity extends Activity {
             setStatus(getString(R.string.camera_api_busy));
             return;
         }
-        detachPreviewFilter();
         setShutterReady(false);
         if (controller != null) {
             try {
@@ -1071,7 +997,6 @@ public class MainActivity extends Activity {
         if (controller == null) return;
         if (id == cameraId && controller.isOpen()) return;
         if (busy || countdownActive) return;
-        detachPreviewFilter();
         cameraId = id;
         zoomRatio = 1f;
         boolean opened = controller.selectLens(id);
@@ -1117,11 +1042,7 @@ public class MainActivity extends Activity {
         // yüzey boyutu; Camera2: takaslı yüzey boyutu). UI yüzeyi/oranı
         // ayrıca takaslayıp ikinci kez döndürmez; bu metot yalnızca
         // portrait ekran için dik çerçeveyi belirler. Çip değeri içeriğin
-        // dönüşünü seçer, çerçeve her çipte diktir. NV21 filtre overlay'i
-        // ayrıca örneklenirken çevrilir (bkz. downsampleNv21).
-        if (previewFilterView != null) {
-            previewFilterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        }
+        // dönüşünü seçer, çerçeve her çipte diktir.
 
         double frameRatio = aspectRatio != null ? aspectRatio.value : 4.0 / 3.0;
         CameraController.SizeWH picture = controller != null ? controller.getPictureSize() : null;
@@ -1489,20 +1410,6 @@ public class MainActivity extends Activity {
         box.addView(settingsRow(R.string.camera_setting_sound,
                 chipRow(soundChips), false));
 
-        List<TextView> livePreviewChips = new ArrayList<>();
-        livePreviewChips.add(menuChip(getString(R.string.camera_option_on),
-                livePreviewEnabled, true, () -> {
-                    setLivePreviewEnabled(true);
-                    fillCameraMenu();
-                }));
-        livePreviewChips.add(menuChip(getString(R.string.camera_option_off),
-                !livePreviewEnabled, true, () -> {
-                    setLivePreviewEnabled(false);
-                    fillCameraMenu();
-                }));
-        box.addView(settingsRow(R.string.camera_setting_live_preview,
-                chipRow(livePreviewChips), false));
-
         return box;
     }
 
@@ -1673,24 +1580,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Canlı efekti kaydeder; kapalıyken overlay'i hemen gizler, açıkken alfasını uygular. */
-    private void setLivePreviewEnabled(boolean enabled) {
-        livePreviewEnabled = enabled;
-        if (settings != null) settings.setLivePreviewEnabled(enabled);
-        if (!enabled) {
-            detachPreviewFilter();
-        } else if (previewFilterView != null) {
-            previewFilterView.animate().cancel();
-            previewFilterView.setAlpha(livePreviewAlpha());
-        }
-    }
-
-    /** Canlı efekt katmanı alfası; ham vizörün üstünde film tonu yoğunluğu. */
-    private float livePreviewAlpha() {
-        if (settings != null) return settings.getLivePreviewAlpha();
-        return SettingsStore.DEFAULT_LIVE_PREVIEW_ALPHA_PERCENT / 100f;
-    }
-
     // ------------------------------------------------------------------
     // Zamanlayıcı
     // ------------------------------------------------------------------
@@ -1774,7 +1663,6 @@ public class MainActivity extends Activity {
 
     private void releaseCamera() {
         stopCountdown();
-        detachPreviewFilter();
         if (controller != null) controller.release();
         // Kamera oturumu bitti; eski bir yakalama geri çağrısı kalan olsa bile
         // yeni oturumun deklanşörünü kilitlemesin.
@@ -1796,315 +1684,17 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------
-    // Canlı film önizlemesi
+    // Canlı film önizlemesi (kaldırıldı)
     // ------------------------------------------------------------------
 
     /**
-     * Seçili film için önizleme görünümünü arka planda hazırlar. LUT kayıtları
-     * burada bir kez ayrıştırılır; hazır olana kadar vizör katmanı gizli kalır.
-     */
-    private void preparePreviewFilter() {
-        final FilmLibrary lib = library;
-        final FilmLibrary.Entry target = recipe;
-        final Handler handler = filterHandler;
-        final int requestId = ++filterPrepareId;
-
-        filterGeneration++;
-        filterPrepared = false;
-        hidePreviewFilter();
-        if (handler == null) return;
-
-        handler.post(() -> {
-            if (requestId != filterPrepareId) return;
-            boolean ok;
-            try {
-                ok = previewFilter.prepare(target, lib);
-            } catch (Throwable t) {
-                Log.w(TAG, "Önizleme filtresi hazırlanamadı", t);
-                ok = false;
-            }
-            if (requestId == filterPrepareId) filterPrepared = ok;
-        });
-    }
-
-    /** Önizleme filtresi katmanını temizler; donanım geri çağrısı denetleyicidedir. */
-    private void detachPreviewFilter() {
-        filterGeneration++;
-        filterInFlight = false;
-        filterLastFrameAt = 0L;
-        hidePreviewFilter();
-    }
-
-    /**
-     * Denetleyiciden gelen kare. Burada yalnızca küçük bir örnek
-     * kopyalanır; YUV dönüşümü ve efekt {@code preview-filter} iş
-     * parçacığında yapılır. Tampon denetleyici tarafından geri verilir.
+     * Denetleyiciden gelen kareler bilinçli olarak işlenmez: canlı efekt
+     * overlay'i kaldırıldığı için vizör yalnızca ham SurfaceView görüntüsüdür.
+     * Tamponlar denetleyicide geri verilir; çekim hattı
+     * (ShotProcessor/Developer/FilmEngine) bu yola bağlı değildir.
      */
     private void onPreviewFrame(byte[] data, int width, int height) {
-        if (data == null || width <= 0 || height <= 0) return;
-        if (controller == null || !controller.isOpen() || !controller.isPreviewRunning()) return;
-        if (!livePreviewEnabled) return;
-        if (busy) {
-            // Çekim/kayıt sırasında CPU'yu lab hattına bırak; vizör canlı kalsın.
-            if (previewFilterView != null
-                    && previewFilterView.getVisibility() == View.VISIBLE) {
-                hidePreviewFilter();
-            }
-            return;
-        }
-        if (filterInFlight || !filterPrepared) return;
-        if (data.length < width * height * 3 / 2) return;
-        if (!ensureFilterSamples(width, height)) return;
-        if (filterSamples == null || filterPixels == null) return;
-
-        final long now = SystemClock.uptimeMillis();
-        if (now - filterLastFrameAt < FILTER_FRAME_INTERVAL_MS) return;
-        filterLastFrameAt = now;
-
-        final int ow = filterSampleW;
-        final int oh = filterSampleH;
-        final byte[] samples = filterSamples;
-        downsampleNv21(data, width, height, filterStep, samples, ow, oh,
-                SettingsStore.normalizeOrientationDegrees(orientationDegrees));
-
-        final int[] pixels = filterPixels;
-        final Bitmap target = filterBitmaps[filterBitmapIndex];
-        if (pixels == null || target == null) return;
-        filterBitmapIndex ^= 1;
-
-        final int generation = filterGeneration;
-        final Handler handler = filterHandler;
-        if (handler == null) return;
-
-        filterInFlight = true;
-        if (!handler.post(() -> renderFilterFrame(samples, ow, oh, pixels, target, generation))) {
-            filterInFlight = false;
-        }
-    }
-
-    /**
-     * Cihaz kapasitesine göre başlangıç örnek sınırını seçer. Düşük RAM'li
-     * cihazlar 480'de kalır, orta kapasiteliler 720 kullanır; diğerleri
-     * en fazla 1080 kullanır. Gerçek örnek adımı önizleme uzun kenarından
-     * türetilir ({@link #ensureFilterSamples}); kare maliyeti artarsa sınır
-     * çalışma sırasında kademeli olarak 720'ye, oradan 480'e düşülür.
-     */
-    private int preferredFilterMaxSide() {
-        try {
-            ActivityManager manager =
-                    (ActivityManager) getSystemService(ACTIVITY_SERVICE);
-            if (manager != null) {
-                boolean lowRam = Build.VERSION.SDK_INT >= 19 && manager.isLowRamDevice();
-                if (lowRam || manager.getMemoryClass() < 192) {
-                    return FILTER_MAX_SIDE_LOW;
-                }
-                if (manager.getMemoryClass() < 256) {
-                    return FILTER_MAX_SIDE_HIGH;
-                }
-            }
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Önizleme örnek sınırı belirlenemedi", e);
-        }
-        return FILTER_MAX_SIDE_CAP;
-    }
-
-    /**
-     * Kare boyutuna ve o anki örnek sınırına göre örnek tamponlarını hazırlar.
-     * Boyut değiştiyse (veya maliyet nedeniyle sınır düştüyse) eski kare
-     * gizlenir; bellek ayrılamazsa sınır kademeli düşürülür, aynı boyutta tekrarlanmaz.
-     */
-    private boolean ensureFilterSamples(int w, int h) {
-        for (int attempt = 0; attempt < 3; attempt++) {
-            final int maxSide = filterEffectiveMaxSide;
-            int step = (int) Math.ceil(Math.max(w, h) / (double) maxSide);
-            if (step < 1) step = 1;
-            // NV21 sensör yönündedir; overlay örnekleri görüntülenen yöne
-            // çevrilir (90/270'de boyutlar takaslanır). HAL'a bu boyut
-            // verilmez, yalnızca overlay tamponları bununla hazırlanır.
-            final int orientation =
-                    SettingsStore.normalizeOrientationDegrees(orientationDegrees);
-            CameraController.SizeWH sampleSize =
-                    SizeChooser.orientedSampleSize(w, h, step, orientation);
-            if (sampleSize == null) return false;
-            final int ow = sampleSize.width;
-            final int oh = sampleSize.height;
-            if (ow <= 0 || oh <= 0) return false;
-
-            if (ow == filterSampleW && oh == filterSampleH
-                    && orientation == filterSampleOrientationDegrees
-                    && filterSamples != null && filterPixels != null
-                    && filterBitmaps[0] != null && filterBitmaps[1] != null) {
-                return true;
-            }
-            if (ow == filterAllocFailedW && oh == filterAllocFailedH) return false;
-
-            final byte[] samples;
-            final int[] pixels;
-            final Bitmap bitmap0;
-            final Bitmap bitmap1;
-            try {
-                samples = new byte[ow * oh * 3];
-                pixels = new int[ow * oh];
-                bitmap0 = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
-                bitmap1 = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Önizleme karesi için bellek ayrılamadı", e);
-                filterAllocFailedW = ow;
-                filterAllocFailedH = oh;
-                if (maxSide > FILTER_MAX_SIDE_HIGH) {
-                    filterEffectiveMaxSide = FILTER_MAX_SIDE_HIGH;
-                    continue;
-                }
-                if (maxSide > FILTER_MAX_SIDE_LOW) {
-                    filterEffectiveMaxSide = FILTER_MAX_SIDE_LOW;
-                    continue;
-                }
-                return false;
-            }
-
-            filterSamples = samples;
-            filterPixels = pixels;
-            filterBitmaps[0] = bitmap0;
-            filterBitmaps[1] = bitmap1;
-            filterBitmapIndex = 0;
-            filterSampleW = ow;
-            filterSampleH = oh;
-            filterSampleOrientationDegrees = orientation;
-            filterStep = step;
-            filterAllocFailedW = 0;
-            filterAllocFailedH = 0;
-            // Önceki boyutun karesi görünmesin; eski nesil kare ekrana dönmesin.
-            filterGeneration++;
-            hidePreviewFilter();
-            return true;
-        }
-        return false;
-    }
-
-    /**
-     * NV21 karesinden her {@code step} pikselde bir Y, V, U örneği alır ve
-     * örneği görüntülenen yöne çevirir. NV21 kareleri sensör yönündedir
-     * ({@code setDisplayOrientation} geri çağrı verisini döndürmez); bu
-     * dönüş, HAL'ın vizör yüzeyine uyguladığı dönüşün overlay karşılığıdır
-     * ve yüzeyden ayrı ikinci bir yüzey dönüşü değildir. 90/270'de çıktı
-     * boyutları takaslıdır ({@code ow}/{@code oh} öyle hazırlanır).
-     */
-    private static void downsampleNv21(byte[] data, int w, int h, int step,
-                                       byte[] out, int ow, int oh,
-                                       int orientationDegrees) {
-        final int plane = ow * oh;
-        final int vBase = plane;
-        final int uBase = plane * 2;
-        final int chromaBase = w * h;
-        final int srcSampleW = (w + step - 1) / step;
-        final int srcSampleH = (h + step - 1) / step;
-        for (int oy = 0; oy < oh; oy++) {
-            final int dstRow = oy * ow;
-            for (int ox = 0; ox < ow; ox++) {
-                final int sampleX = SizeChooser.sourceSampleX(
-                        ox, oy, srcSampleW, srcSampleH, orientationDegrees);
-                final int sampleY = SizeChooser.sourceSampleY(
-                        ox, oy, srcSampleW, srcSampleH, orientationDegrees);
-                int sx = sampleX * step;
-                int sy = sampleY * step;
-                if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1;
-                if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1;
-                final int c = chromaBase + (sy >> 1) * w + (sx & ~1);
-                out[dstRow + ox] = data[sy * w + sx];
-                out[vBase + dstRow + ox] = data[c];
-                out[uBase + dstRow + ox] = data[c + 1];
-            }
-        }
-    }
-
-    /**
-     * Kare maliyetini izler. EMA üst üste yavaşsa sınır önce 720'ye, orada
-     * da yavaşsa 480'e kalıcı düşürülür; tamponların yeniden tahsisini
-     * sonraki kare yapar. Yalnızca {@code preview-filter} iş parçacığından
-     * çağrılır.
-     */
-    private void noteFilterFrameCost(long elapsedMs, int longestSide) {
-        if (longestSide <= FILTER_MAX_SIDE_LOW) return;
-        if (!filterCostPrimed) {
-            filterCostEmaMs = elapsedMs;
-            filterCostPrimed = true;
-        } else {
-            filterCostEmaMs = filterCostEmaMs * 0.7f + elapsedMs * 0.3f;
-        }
-        if (filterCostEmaMs > FILTER_SLOW_EMA_MS) {
-            if (++filterSlowStreak >= FILTER_SLOW_FRAMES_TO_DOWNGRADE) {
-                int reduced = filterEffectiveMaxSide > FILTER_MAX_SIDE_HIGH
-                        ? FILTER_MAX_SIDE_HIGH : FILTER_MAX_SIDE_LOW;
-                filterEffectiveMaxSide = reduced;
-                filterSlowStreak = 0;
-                // Yeni çözünürlük taze ölçülmeli; eski EMA ikinci düşüşü tetiklemesin.
-                filterCostPrimed = false;
-                filterCostEmaMs = 0f;
-                Log.i(TAG, "Önizleme karesi pahalı; örnek sınırı " + reduced + "'e düştü");
-            }
-        } else {
-            filterSlowStreak = 0;
-        }
-    }
-
-    /** Filtreyi uygular ve hazır kareyi UI iş parçacığına devreder. */
-    private void renderFilterFrame(byte[] samples, int ow, int oh,
-                                   int[] pixels, Bitmap target, int generation) {
-        boolean ok = false;
-        final long startedAt = SystemClock.uptimeMillis();
-        try {
-            previewFilter.apply(samples, ow, oh, pixels);
-            target.setPixels(pixels, 0, ow, 0, 0, ow, oh);
-            ok = true;
-        } catch (Throwable t) {
-            Log.w(TAG, "Önizleme karesi işlenemedi", t);
-        } finally {
-            filterInFlight = false;
-        }
-        if (!ok) return;
-        noteFilterFrameCost(SystemClock.uptimeMillis() - startedAt,
-                Math.max(ow, oh));
-
-        uiHandler.post(() -> {
-            if (generation != filterGeneration) return;
-            if (!controller.isOpen() || !controller.isPreviewRunning()) return;
-            showPreviewFilter(target);
-        });
-    }
-
-    private void showPreviewFilter(Bitmap bitmap) {
-        if (previewFilterView == null || bitmap == null) return;
-        if (!livePreviewEnabled) return;
-        previewFilterView.setImageBitmap(bitmap);
-        if (previewFilterView.getVisibility() == View.VISIBLE) return;
-        // Tam opaklığa değil ayardaki alfaya açıl: örnek düşük çözünürlüklü
-        // olsa da keskin ham vizör altından görünür, pikselleşme olmaz.
-        previewFilterView.setAlpha(0f);
-        previewFilterView.setVisibility(View.VISIBLE);
-        previewFilterView.animate().alpha(livePreviewAlpha()).setDuration(180).start();
-    }
-
-    private void hidePreviewFilter() {
-        if (previewFilterView == null) return;
-        previewFilterView.animate().cancel();
-        previewFilterView.setAlpha(livePreviewAlpha());
-        previewFilterView.setImageBitmap(null);
-        previewFilterView.setVisibility(View.GONE);
-    }
-
-    /** Activity kapanırken iş parçacığını ve bekleyen kareleri bırakır. */
-    private void shutdownPreviewFilter() {
-        detachPreviewFilter();
-        Handler handler = filterHandler;
-        filterHandler = null;
-        if (handler != null) handler.removeCallbacksAndMessages(null);
-        if (filterThread != null) {
-            filterThread.quitSafely();
-            filterThread = null;
-        }
-        filterPrepareId++;
-        filterPrepared = false;
-        previewFilter.reset();
+        // No-op: çift görüntü/ghosting riski yok.
     }
 
     // ------------------------------------------------------------------
@@ -2242,7 +1832,6 @@ public class MainActivity extends Activity {
         super.onDestroy();
         dismissCameraMenu();
         releaseCamera();
-        shutdownPreviewFilter();
         if (shareServer != null) {
             shareServer.stop();
             shareServer = null;

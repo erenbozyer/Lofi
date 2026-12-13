@@ -8,6 +8,10 @@ import com.example.lofi.engine.WhiteBalance;
 /**
  * Vizör önizlemesine seçili filmin görünümünü uygular.
  *
+ * <p>Not: Canlı overlay kaldırıldığı için bu sınıf şu an hiçbir yerden
+ * çağrılmaz (ölü kod olarak durur). Çekim hattı bu sınıfı kullanmaz;
+ * efekt {@code FilmEngine}/{@code Developer} üzerinden uygulanır.</p>
+ *
  * <p>Tek sorumluluk: düşük çözünürlüklü, NV21'den indirgenmiş bir kareye
  * otomatik beyaz denge, ton LUT'u, sıcaklık/tint, doygunluk/vibrance, renk
  * ayrımı, hue, 3B LUT, fade, gölge/vurgu tonu ve vignette aşamalarını

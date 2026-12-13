@@ -43,8 +43,8 @@ final class SettingsStore {
     /** Deneysel RAW (DNG) çekim (Aşama 4); varsayılan kapalı. */
     static final boolean DEFAULT_RAW_CAPTURE_ENABLED = false;
 
-    /** Canlı önizleme efekti (vizör overlay'i); varsayılan açık. */
-    static final boolean DEFAULT_LIVE_PREVIEW_ENABLED = true;
+    /** Canlı önizleme efekti (vizör overlay'i) kaldırıldı; varsayılan kapalı. */
+    static final boolean DEFAULT_LIVE_PREVIEW_ENABLED = false;
     /** Canlı efekt yoğunluğu (yüzde); ham keskin vizörün üstünde film tonu. */
     static final int DEFAULT_LIVE_PREVIEW_ALPHA_PERCENT = 40;
     static final int MIN_LIVE_PREVIEW_ALPHA_PERCENT = 35;
@@ -295,17 +295,17 @@ final class SettingsStore {
     // Canlı önizleme efekti
     // ------------------------------------------------------------------
 
-    /** Canlı efekt overlay'i etkin mi? Varsayılan açık; bozuk değer açığa döner. */
+    /**
+     * Canlı efekt overlay'i etkin mi? Overlay kaldırıldı; kayıtlı eski
+     * {@code true} değeri de çift görüntü yapmasın diye daima kapalı döner.
+     */
     boolean isLivePreviewEnabled() {
-        try {
-            return prefs.getBoolean(KEY_LIVE_PREVIEW, DEFAULT_LIVE_PREVIEW_ENABLED);
-        } catch (ClassCastException e) {
-            return DEFAULT_LIVE_PREVIEW_ENABLED;
-        }
+        return false;
     }
 
     void setLivePreviewEnabled(boolean enabled) {
-        prefs.edit().putBoolean(KEY_LIVE_PREVIEW, enabled).apply();
+        // Overlay yok; eski kayıt da kapalıya çekilir.
+        prefs.edit().putBoolean(KEY_LIVE_PREVIEW, false).apply();
     }
 
     /** 35..45 aralığında canlı efekt yoğunluğu yüzdesi; bozuk değer varsayılana döner. */

@@ -79,9 +79,6 @@
     <string name="save_failed_default">Kayıt başarısız</string>
     <string name="shoot_error">Çekim hatası: %1$s</string>
 
-    <!-- Canlı film önizlemesi -->
-    <string name="preview_filter_description">Canlı film önizlemesi</string>
-
     <!-- Kamera kontrolleri -->
     <string name="camera_menu_title">Kamera</string>
     <string name="camera_more">···</string>
@@ -125,7 +122,6 @@
     <string name="camera_setting_jpeg">JPEG kalitesi</string>
     <string name="camera_setting_grid">Izgara</string>
     <string name="camera_setting_sound">Deklanşör sesi</string>
-    <string name="camera_setting_live_preview">Canlı efekt</string>
     <string name="camera_jpeg_85">85</string>
     <string name="camera_jpeg_95">95</string>
     <string name="camera_grid_3x3">3×3</string>
