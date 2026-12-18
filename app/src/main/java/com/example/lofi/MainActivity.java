@@ -68,6 +68,8 @@ public class MainActivity extends Activity {
 
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
+    /** Galeri/ekran dönüş geçişi (gallery_exit 160 ms) oturmadan vizörü açma. */
+    private static final long PREVIEW_RESTORE_DELAY_MS = 220L;
 
     private CameraController controller;
     private int cameraId = -1;
@@ -141,6 +143,11 @@ public class MainActivity extends Activity {
     private Runnable countdownRunnable;
     private boolean countdownActive;
     private int countdownRemaining;
+    /** Yaşam döngüsü: kamera yalnızca ön plandayken ve geçiş oturduktan sonra açılır. */
+    private boolean activityResumed;
+    private boolean pausedSinceLaunch;
+    private boolean previewRestorePending;
+    private final Runnable previewRestoreRunnable = () -> restorePreviewAfterResume();
 
     // ------------------------------------------------------------------
     // Wi-Fi paylaşım sunucusu
@@ -213,12 +220,27 @@ public class MainActivity extends Activity {
         preview.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
-                if (controller != null && controller.isOpen()) restartPreview();
-                else openCamera();
+                if (!activityResumed || isFinishing() || isDestroyed()) return;
+                if (controller != null && controller.isOpen()) {
+                    restartPreview();
+                    return;
+                }
+                // Galeri/başka ekrandan dönüşte çıkış animasyonu ve SurfaceView
+                // yerleşimi oturmadan kamera açılmaz; onResume ile tek noktadan
+                // zamanlanır (çift açılış/oturum kurulumu olmaz).
+                if (pausedSinceLaunch) {
+                    if (!previewRestorePending) schedulePreviewRestore();
+                    return;
+                }
+                openCamera();
             }
 
             @Override
             public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                if (!activityResumed || isFinishing() || isDestroyed()) return;
+                // Sabit yüzey boyutu yerleşimi burada uygulanır; denetleyici
+                // yalnızca gerçekten geometri/yüzey değiştiyse oturumu kurar
+                // veya yeniler (aynı yüzeyde gereksiz yeniden kurulum yok).
                 if (controller != null && controller.isOpen() && !busy) restartPreview();
             }
 
@@ -868,6 +890,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void openCamera() {
+        if (!activityResumed || isFinishing() || isDestroyed()) return;
         if (controller == null || controller.isOpen()) return;
         if (!hasCameraPermission()) return;
         if (!hasUsablePreviewSurface()) return;
@@ -1603,6 +1626,7 @@ public class MainActivity extends Activity {
     }
 
     private void releaseCamera() {
+        cancelPendingPreviewRestore();
         stopCountdown();
         if (controller != null) controller.release();
         // Kamera oturumu bitti; eski bir yakalama geri çağrısı kalan olsa bile
@@ -1611,6 +1635,31 @@ public class MainActivity extends Activity {
         pendingCapture = null;
         setShutterReady(false);
         updateZoomUi();
+    }
+
+    /** Dönüş sonrası vizör açılışını geçiş animasyonu oturana kadar erteler. */
+    private void schedulePreviewRestore() {
+        previewRestorePending = true;
+        uiHandler.removeCallbacks(previewRestoreRunnable);
+        uiHandler.postDelayed(previewRestoreRunnable, PREVIEW_RESTORE_DELAY_MS);
+    }
+
+    private void cancelPendingPreviewRestore() {
+        previewRestorePending = false;
+        uiHandler.removeCallbacks(previewRestoreRunnable);
+    }
+
+    /** Galeri/başka ekrandan dönüşte SurfaceView'ı yeniden ölçüp vizörü geri kurar. */
+    private void restorePreviewAfterResume() {
+        previewRestorePending = false;
+        if (!activityResumed || isFinishing() || isDestroyed()) return;
+        if (controller == null) return;
+        updatePreviewLayout();
+        if (controller.isOpen()) {
+            if (hasUsablePreviewSurface()) restartPreview();
+        } else if (hasUsablePreviewSurface()) {
+            openCamera();
+        }
     }
 
     /** Denetleyiciden gelen açılış/oturum hatasını güvenli biçimde durum satırına yazar. */
@@ -1639,7 +1688,8 @@ public class MainActivity extends Activity {
     }
 
     private void restartPreview() {
-        if (controller == null || !controller.isOpen() || isFinishing() || isDestroyed()) return;
+        if (controller == null || !controller.isOpen() || !activityResumed
+                || isFinishing() || isDestroyed()) return;
         startPreviewSafely();
     }
 
@@ -1763,18 +1813,30 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         // Film seçiciden dönerken durum satırındaki "Sıradaki kare" mesajı
         // açılış tamamlanana kadar korunur; bayrağı açılış postOpenSync tüketir.
         if (!filmSelectionStatusPending && library != null && recipe != null
                 && hasCameraPermission() && hasStoragePermission()) {
             setStatus(getString(R.string.status_ready));
         }
+        cancelPendingPreviewRestore();
         if (controller != null && controller.isOpen()) {
             // Kamera zaten açıksa bekleyen bayrak bayat kalmasın.
             filmSelectionStatusPending = false;
+            syncFromController();
             if (hasUsablePreviewSurface()) restartPreview();
-        } else if (hasUsablePreviewSurface()) {
-            openCamera();
+        } else {
+            // Dönüşte SurfaceView'ı yeniden ölç; kamera ancak geçiş
+            // animasyonu ve yüzey yerleşimi oturduktan sonra açılır.
+            updatePreviewLayout();
+            if (hasUsablePreviewSurface()) {
+                if (pausedSinceLaunch) {
+                    schedulePreviewRestore();
+                } else {
+                    openCamera();
+                }
+            }
         }
         updateZoomUi();
     }
@@ -1782,6 +1844,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        activityResumed = false;
+        pausedSinceLaunch = true;
+        cancelPendingPreviewRestore();
         dismissCameraMenu();
         // Ön plan servisi yok; arka planda süreç öldürülebilir. Sunucu arka
         // planda kalmasın: dönüşte kullanıcı menüden yeni token ile başlatır.
@@ -1800,6 +1865,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        activityResumed = false;
+        pausedSinceLaunch = true;
+        cancelPendingPreviewRestore();
         dismissCameraMenu();
         releaseCamera();
         if (shareServer != null) {

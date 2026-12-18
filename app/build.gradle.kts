@@ -16,6 +16,14 @@ android {
     }
 
     signingConfigs {
+        // Sabit debug anahtarı: CI runner'ları ephemeral olduğu için her derlemede
+        // farklı varsayılan debug anahtarı üretilmesin; üstüne kurulum çalışsın.
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         create("release") {
             storeFile = file("release.jks")
             storePassword = System.getenv("STORE_PASSWORD")
@@ -25,6 +33,9 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         getByName("release") {
             isMinifyEnabled = false
             proguardFiles(

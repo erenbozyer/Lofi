@@ -45,10 +45,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>Camera2 denetleyicisi CameraController sözleşmesinin tek uygulamasıdır
  * (varsayılan ve tek desteklenen API Camera2'dir). Bu sınıf hiçbir UI/bağımlılık eklemez:
- * {@link CameraManager} ile açılır, {@code YUV_420_888} ImageReader kareleri
- * paketlenmiş NV21'e çevrilip {@link Listener#onPreviewFrame} ile verilir,
- * JPEG ImageReader çıktısı {@link Listener#onJpegCaptured} ile
- * {@code ShotProcessor}'a aynen gider.</p>
+ * {@link CameraManager} ile açılır, önizleme doğrudan tek SurfaceView yüzeyine
+ * verilir (ara YUV ImageReader/kare dönüşümü yoktur), JPEG ImageReader çıktısı
+ * {@link Listener#onJpegCaptured} ile {@code ShotProcessor}'a aynen gider.</p>
  *
  * <p>Önemli uyum noktaları:</p>
  * <ul>
@@ -61,13 +60,16 @@ import java.util.concurrent.atomic.AtomicReference;
  *       {@code JPEG_ORIENTATION}'a yazılır; vizör yüzeyi 90/270'de takaslı
  *       sabit boyuta alınır (SurfaceView dönüşümünün Camera2 karşılığı).
  *       Bu, vizörün tek dönüş noktasıdır; UI yüzeyi ayrıca döndürmez.
- *       YUV/NV21 kareleri sensör yönündedir, canlı filtre overlay'i
- *       {@code MainActivity}'de aynı değerle bir kez çevrilir.</li>
+ *       Sabit yüzey boyutu oturum kurulmadan önce bildirilir; SurfaceView
+ *       yeni geometriyi uygulayıp {@code surfaceChanged} verene kadar oturum
+ *       kurulmaz (eski/yeni tampon adımı uyuşmazlığından doğan çizik görüntü
+ *       oluşmaz).</li>
  *   <li>HAL pikseli döndürürken EXIF orientation etiketi de yazabildiği için
  *       teslim edilen JPEG'de etiket 1'e (NORMAL) çekilir; çift dönüş ve
  *       {@code ExifWriter} kopyasıyla ikinci dönüş engellenir.</li>
- *   <li>Oturum, yüzey + JPEG + YUV birleşimi LEGACY cihazlarda reddedilirse
- *       giderek basitleşen basamaklarla yeniden denenir.</li>
+ *   <li>Oturum, yüzey + JPEG (+ isteğe bağlı RAW) birleşimi cihazda
+ *       reddedilirse giderek basitleşen basamaklarla yeniden denenir; önizleme
+ *       isteği yalnızca tek SurfaceView yüzeyini hedefler.</li>
  *   <li>TORCH (Aşama 2): {@code FLASH_INFO_AVAILABLE} true ve desteklenen
  *       AE modlarında {@code CONTROL_AE_MODE_ON} varsa destek listesine girer;
  *       vizörde sürekli yanar, still capture'da {@code FLASH_MODE_TORCH} kalır,
@@ -103,8 +105,16 @@ final class Camera2Controller implements CameraController {
     private static final long BURST_TARGET_MS = 2000L;
     /** Burst birleştirmede bant yüksekliği. */
     private static final int BURST_BAND_ROWS = 64;
-    /** Önizleme filtresi için YUV okuyucu uzun kenar üst sınırı (piksel). */
-    private static final int MAX_YUV_READER_SIDE = 768;
+    /** Oturum kurulum sonucu: hiçbir basamak kurulamadı. */
+    private static final int SESSION_RESULT_FAILED = -1;
+    /** Oturum kurulum sonucu: oturum hazır. */
+    private static final int SESSION_RESULT_CONFIGURED = 0;
+    /**
+     * Oturum kurulum sonucu: sabit yüzey boyutu SurfaceView'a bildirildi ancak
+     * yeni geometri henüz uygulanmadı; kurulum {@code surfaceChanged} sonrası
+     * aynı basamaktan sürdürülür.
+     */
+    private static final int SESSION_RESULT_PENDING_SURFACE = 1;
 
     private final Context context;
     private final Object sessionLock = new Object();
@@ -119,8 +129,16 @@ final class Camera2Controller implements CameraController {
     private volatile CameraCaptureSession session;
     /** Geçerli oturumun çıktılarına eklenen vizör yüzeyi; yoksa null. */
     private Surface sessionPreviewSurface;
+    /** Oturumun kurulduğu andaki uygulanmış yüzey çerçevesi (0 = bilinmiyor). */
+    private int sessionSurfaceWidth;
+    private int sessionSurfaceHeight;
+    /** Yüzeye bildirilen son sabit boyut; yinelenen setFixedSize çağrılarını keser. */
+    private int fixedSurfaceWidth;
+    private int fixedSurfaceHeight;
+    /** Yüzey yerleşimi beklenirken kalınan basamak ve plan imzası; -1 = yok. */
+    private int pendingLevelIndex = -1;
+    private String pendingPlanKey;
     private volatile ImageReader jpegReader;
-    private volatile ImageReader yuvReader;
     /** Deneysel RAW okuyucu; yalnızca RAW'lı oturum basamağında kurulur. */
     private volatile ImageReader rawReader;
     /** Bekleyen RAW çekimi (sonuç + görüntü korelasyonu); bkz. RawPending. */
@@ -189,8 +207,6 @@ final class Camera2Controller implements CameraController {
     private boolean burstTorchShot;
     private FlashMode burstFlashMode = FlashMode.AUTO;
     private long burstStartUptimeMs;
-    /** Yalnızca kamera arka plan iş parçacığından dokunulur. */
-    private byte[] previewNv21;
 
     /**
      * Bir RAW çekiminin iki parçası: {@link CaptureResult} (çekim geri
@@ -282,6 +298,10 @@ final class Camera2Controller implements CameraController {
         currentCameraIdString = null;
         currentPictureSize = null;
         currentPreviewSize = null;
+        fixedSurfaceWidth = 0;
+        fixedSurfaceHeight = 0;
+        pendingLevelIndex = -1;
+        pendingPlanKey = null;
         maxZoomRatioValue = 1f;
         afModeToUse = -1;
         // holder/listener bilinçli olarak korunur: selectLens() legacy gibi
@@ -299,9 +319,10 @@ final class Camera2Controller implements CameraController {
         storeConfig(config);
         if (device == null) return true;
         boolean wasRunning = previewRunning;
-        boolean ok = createSessionWithFallback();
-        if (ok && wasRunning) startPreviewInternal();
-        return ok;
+        int result = createSessionWithFallback();
+        if (result == SESSION_RESULT_FAILED) return false;
+        if (result == SESSION_RESULT_CONFIGURED && wasRunning) startPreviewInternal();
+        return true;
     }
 
     private void storeConfig(Config config) {
@@ -313,6 +334,8 @@ final class Camera2Controller implements CameraController {
         shutterSoundEnabled = config.shutterSoundEnabled;
         orientationDegrees =
                 CameraController.normalizeOrientationDegrees(config.orientationDegrees);
+        pendingLevelIndex = -1;
+        pendingPlanKey = null;
     }
 
     private boolean openInternal() {
@@ -396,14 +419,19 @@ final class Camera2Controller implements CameraController {
             cameraSession++;
             zoomRatio = 1f;
 
-            boolean configured = createSessionWithFallback();
-            if (!configured) {
+            int setupResult = createSessionWithFallback();
+            if (setupResult == SESSION_RESULT_FAILED) {
                 // Vizörsüz/oturumsuz açık kamera bırakılmaz: cihazı kapatıp
                 // hatayı bildir; MainActivity Legacy'ye düşmeden kapalı kalır.
                 Log.w(TAG, "Kamera oturumu kurulamadı");
                 releaseBrokenCamera();
                 if (listener != null) listener.onCameraError("Kamera oturumu kurulamadı");
                 return false;
+            }
+            if (setupResult == SESSION_RESULT_PENDING_SURFACE) {
+                // SurfaceView sabit boyutu henüz uygulamadı; oturum ve vizör
+                // surfaceChanged geldiğinde startPreviewInternal() ile kurulur.
+                return true;
             }
             if (!startPreviewInternal()) {
                 Log.w(TAG, "Vizör başlatılamadı");
@@ -608,43 +636,16 @@ final class Camera2Controller implements CameraController {
         return new ArrayList<>();
     }
 
-    private SizeWH chooseYuvReaderSize(List<SizeWH> yuvSizes, double ratioValue) {
-        if (yuvSizes == null || yuvSizes.isEmpty()) return null;
-        SizeWH oriented = SizeChooser.previewSizeFor(
-                yuvSizes, ratioValue, orientationDegrees);
-        if (oriented == null) oriented = SizeChooser.previewSizeFor(yuvSizes, ratioValue);
-        if (oriented != null
-                && Math.max(oriented.width, oriented.height) <= MAX_YUV_READER_SIDE) {
-            return oriented;
-        }
-        // Filtre görüntüsü küçük yeter; gereksiz büyük okuyucu dönüşüm
-        // maliyetini artırır. Orana yakın, sınır altı en büyük boyut seçilir.
-        SizeWH best = null;
-        long bestPixels = -1;
-        for (SizeWH size : yuvSizes) {
-            if (size == null) continue;
-            if (Math.max(size.width, size.height) > MAX_YUV_READER_SIDE) continue;
-            if (!SizeChooser.matchesAspect(size.width, size.height, ratioValue, 0.10)) {
-                continue;
-            }
-            if (size.pixels() > bestPixels) {
-                best = size;
-                bestPixels = size.pixels();
-            }
-        }
-        return best != null ? best : oriented;
-    }
-
-    private static void addLevel(List<int[]> levels, int useJpeg, int useYuv,
-                                 int swap, int useRaw) {
+    private static void addLevel(List<int[]> levels, int useJpeg, int swap,
+                                 int useRaw) {
         for (int[] level : levels) {
-            if (level[0] == useJpeg && level[1] == useYuv && level[2] == swap
-                    && level[3] == useRaw) return;
+            if (level[0] == useJpeg && level[1] == swap
+                    && level[2] == useRaw) return;
         }
-        levels.add(new int[]{useJpeg, useYuv, swap, useRaw});
+        levels.add(new int[]{useJpeg, swap, useRaw});
     }
 
-    private boolean createSessionWithFallback() {
+    private int createSessionWithFallback() {
         synchronized (sessionSetupLock) {
             return createSessionWithFallbackInternal();
         }
@@ -652,14 +653,21 @@ final class Camera2Controller implements CameraController {
 
     /**
      * Boyutları seçer ve ilk kurulan basamakta durarak oturum kurar.
-     * Basamaklar: yüzey+JPEG+YUV (takaslı yüzey), aynı birleşim takassız
-     * yüzey, yüzey+JPEG, yalnızca yüzey.
+     * Basamaklar: yüzey+JPEG(+RAW, takaslı/takassız yüzey), yüzey+JPEG
+     * (takaslı/takassız), yalnızca yüzey. Önizleme çıktısı her basamakta tek
+     * SurfaceView yüzeyidir; YUV_420_888 okuyucu/akışı yoktur.
      *
-     * @return bir oturum kurulduysa true
+     * <p>Sabit yüzey boyutu oturumdan önce bildirilir. SurfaceView yeni
+     * geometriyi henüz uygulamadıysa oturum eski tampon boyutuyla kurulmaz;
+     * sonuç {@link #SESSION_RESULT_PENDING_SURFACE} döner ve aynı basamak
+     * {@code surfaceChanged} sonrasındaki çağrıda sürdürülür.</p>
+     *
+     * @return {@link #SESSION_RESULT_CONFIGURED},
+     *         {@link #SESSION_RESULT_PENDING_SURFACE} veya
+     *         {@link #SESSION_RESULT_FAILED}
      */
-    private boolean createSessionWithFallbackInternal() {
+    private int createSessionWithFallbackInternal() {
         List<SizeWH> jpegSizes = new ArrayList<>();
-        List<SizeWH> yuvSizes = new ArrayList<>();
         List<SizeWH> surfaceSizes = new ArrayList<>();
         List<SizeWH> rawSizes = new ArrayList<>();
         CameraCharacteristics chars = currentCharacteristics;
@@ -669,16 +677,15 @@ final class Camera2Controller implements CameraController {
                         CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                 if (map != null) {
                     jpegSizes = toSizeWHList(map.getOutputSizes(ImageFormat.JPEG));
-                    yuvSizes = toSizeWHList(
-                            map.getOutputSizes(ImageFormat.YUV_420_888));
                     surfaceSizes = toSizeWHList(map.getOutputSizes(Surface.class));
                 }
             }
         } catch (Exception e) {
             Log.w(TAG, "Çıkış boyutları okunamadı", e);
         }
-        // RAW boyutları ayrı dene: desteklenmeyen format JPEG/YUV listelerini
-        // düşürmesin; RAW yalnızca API 24+ ve yetenek + ayar açıkken etkinleşir.
+        // RAW boyutları ayrı dene: desteklenmeyen format JPEG/Surface
+        // listelerini düşürmesin; RAW yalnızca API 24+ ve yetenek + ayar
+        // açıkken etkinleşir.
         if (Build.VERSION.SDK_INT >= 24 && chars != null) {
             try {
                 StreamConfigurationMap map = chars.get(
@@ -699,18 +706,14 @@ final class Camera2Controller implements CameraController {
                 jpegSizes, ratioValue, orientationDegrees);
         if (picture == null) picture = SizeChooser.choosePictureSize(jpegSizes);
 
-        List<SizeWH> displayCandidates = !surfaceSizes.isEmpty()
-                ? surfaceSizes : yuvSizes;
         SizeWH preview = SizeChooser.previewSizeFor(
-                displayCandidates, ratioValue, orientationDegrees);
+                surfaceSizes, ratioValue, orientationDegrees);
         if (preview == null) {
             preview = SizeChooser.choosePreviewSize(
-                    displayCandidates, ratioValue, orientationDegrees);
+                    surfaceSizes, ratioValue, orientationDegrees);
         }
         if (preview == null) preview = SizeChooser.choosePreviewSize(
-                displayCandidates, ratioValue);
-
-        SizeWH yuvReaderSize = chooseYuvReaderSize(yuvSizes, ratioValue);
+                surfaceSizes, ratioValue);
 
         // Boyutlar basamak sonucundan bağımsız seçilmiştir; legacy de
         // vizör başlayamasa bile parametre boyutlarını bildirir.
@@ -726,48 +729,126 @@ final class Camera2Controller implements CameraController {
 
         boolean rotated = SizeChooser.isRotatedOrientation(orientationDegrees);
         int useJpeg = picture != null ? 1 : 0;
-        int useYuv = yuvReaderSize != null ? 1 : 0;
         List<int[]> levels = new ArrayList<>();
+        // Boyutlar: [0] JPEG, [1] yüzey takaslı mı, [2] RAW.
         if (rawEnabled) {
-            addLevel(levels, useJpeg, useYuv, rotated ? 1 : 0, 1);
-            addLevel(levels, useJpeg, useYuv, 0, 1);
+            addLevel(levels, useJpeg, rotated ? 1 : 0, 1);
+            addLevel(levels, useJpeg, 0, 1);
         }
-        addLevel(levels, useJpeg, useYuv, rotated ? 1 : 0, 0);
-        addLevel(levels, useJpeg, useYuv, 0, 0);
-        addLevel(levels, useJpeg, 0, 0, 0);
-        addLevel(levels, 0, 0, 0, 0);
+        addLevel(levels, useJpeg, rotated ? 1 : 0, 0);
+        addLevel(levels, useJpeg, 0, 0);
+        addLevel(levels, 0, 0, 0);
 
-        for (int[] level : levels) {
-            if (tryCreateSession(level[0] == 1, level[1] == 1, level[2] == 1,
-                    picture, preview, yuvReaderSize, level[3] == 1, rawSize)) {
-                return true;
+        // Bekleyen basamak yalnızca aynı plan (lens/oran/yön/boyut/RAW)
+        // için sürdürülür; ayar değiştiyse merdiven baştan denenir.
+        String planKey = (currentCameraIdString == null ? "?" : currentCameraIdString)
+                + "|" + ratioWidth + "x" + ratioHeight
+                + "|" + orientationDegrees
+                + "|" + (rawEnabled ? 1 : 0)
+                + "|" + picture + "|" + preview + "|" + rawSize;
+        int startIndex = 0;
+        if (pendingLevelIndex >= 0 && pendingLevelIndex < levels.size()
+                && planKey.equals(pendingPlanKey)) {
+            startIndex = pendingLevelIndex;
+        }
+        pendingLevelIndex = -1;
+        pendingPlanKey = null;
+
+        // Eski oturum yeni geometri/oturum öncesi kapatılır; yüzey beklenirken
+        // eski oturumun yanlış geometriyle tekrarlı istek göndermesini engeller.
+        closeSessionAndReaders();
+
+        for (int i = startIndex; i < levels.size(); i++) {
+            int[] level = levels.get(i);
+            boolean useJpegLevel = level[0] == 1;
+            boolean swapSurface = level[1] == 1;
+            boolean useRawLevel = level[2] == 1;
+            Surface previewTarget = preparePreviewSurface(preview, swapSurface);
+            if (previewTarget == null) {
+                pendingLevelIndex = i;
+                pendingPlanKey = planKey;
+                return SESSION_RESULT_PENDING_SURFACE;
+            }
+            if (tryCreateSession(previewTarget, useJpegLevel, picture,
+                    useRawLevel, rawSize)) {
+                return SESSION_RESULT_CONFIGURED;
             }
         }
         Log.w(TAG, "Hiçbir oturum basamağı kurulamadı");
-        return false;
+        return SESSION_RESULT_FAILED;
     }
 
-    private boolean tryCreateSession(boolean useJpeg, boolean useYuv, boolean swapSurface,
-                                     SizeWH picture, SizeWH preview, SizeWH yuvSize,
-                                     boolean useRaw, SizeWH rawSize) {
-        closeSessionAndReaders();
-        CameraDevice dev = device;
-        if (dev == null) return false;
-
-        final Surface previewTarget = previewSurface();
-        if (previewTarget != null && preview != null) {
+    /**
+     * Sabit yüzey boyutunu oturumdan önce uygular ve geçerli vizör yüzeyini
+     * döndürür. SurfaceView yeni geometriyi henüz uygulamadıysa null döner.
+     */
+    private Surface preparePreviewSurface(SizeWH preview, boolean swapSurface) {
+        if (preview != null && preview.width > 0 && preview.height > 0) {
             int surfaceW = swapSurface ? preview.height : preview.width;
             int surfaceH = swapSurface ? preview.width : preview.height;
-            try {
-                if (holder != null) holder.setFixedSize(surfaceW, surfaceH);
-            } catch (Exception e) {
-                Log.w(TAG, "Vizör yüzeyi boyutu ayarlanamadı", e);
-            }
+            applyFixedSurfaceSize(surfaceW, surfaceH);
+            if (!surfaceFrameMatches(surfaceW, surfaceH)) return null;
         }
+        return previewSurface();
+    }
+
+    /**
+     * Yüzeyin sabit boyutunu bir kez bildirir (takaslı boyutlar hazır gelir).
+     * Aynı boyut ikinci kez bildirilmez; gereksiz requestLayout/surfaceChanged
+     * döngüsünü keser.
+     */
+    private void applyFixedSurfaceSize(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        SurfaceHolder currentHolder = holder;
+        if (currentHolder == null) return;
+        if (width == fixedSurfaceWidth && height == fixedSurfaceHeight) return;
+        fixedSurfaceWidth = width;
+        fixedSurfaceHeight = height;
+        try {
+            currentHolder.setFixedSize(width, height);
+        } catch (RuntimeException e) {
+            fixedSurfaceWidth = 0;
+            fixedSurfaceHeight = 0;
+            Log.w(TAG, "Vizör yüzeyi boyutu ayarlanamadı", e);
+        }
+    }
+
+    /** Uygulanmış SurfaceView çerçevesi istenen sabit boyutla uyumlu mu? */
+    private boolean surfaceFrameMatches(int width, int height) {
+        int[] frame = currentSurfaceFrameSize();
+        if (frame == null) return true; // çerçeve okunamıyorsa kurulumu engelleme
+        return frame[0] == width && frame[1] == height;
+    }
+
+    /** Uygulanmış yüzey çerçevesi [genişlik, yükseklik]; bilinmiyorsa null. */
+    private int[] currentSurfaceFrameSize() {
+        SurfaceHolder currentHolder = holder;
+        if (currentHolder == null) return null;
+        try {
+            Rect frame = currentHolder.getSurfaceFrame();
+            if (frame != null && frame.width() > 0 && frame.height() > 0) {
+                return new int[]{frame.width(), frame.height()};
+            }
+        } catch (RuntimeException ignored) { }
+        return null;
+    }
+
+    private boolean tryCreateSession(final Surface previewTarget, boolean useJpeg,
+                                     SizeWH picture, boolean useRaw, SizeWH rawSize) {
+        closeSessionAndReaders();
+        CameraDevice dev = device;
+        if (dev == null || previewTarget == null || !previewTarget.isValid()) {
+            closeSessionAndReaders();
+            return false;
+        }
+        int[] configuredFrame = currentSurfaceFrameSize();
+        final int configuredSurfaceWidth =
+                configuredFrame != null ? configuredFrame[0] : 0;
+        final int configuredSurfaceHeight =
+                configuredFrame != null ? configuredFrame[1] : 0;
 
         final int creationToken = cameraSession;
         ImageReader newJpegReader = null;
-        ImageReader newYuvReader = null;
         ImageReader newRawReader = null;
         try {
             if (useJpeg && picture != null) {
@@ -776,25 +857,6 @@ final class Camera2Controller implements CameraController {
                 newJpegReader.setOnImageAvailableListener(
                         jpegListenerFor(newJpegReader), bgHandler);
                 jpegReader = newJpegReader;
-            }
-            if (useYuv && yuvSize != null) {
-                newYuvReader = ImageReader.newInstance(
-                        yuvSize.width, yuvSize.height, ImageFormat.YUV_420_888, 2);
-                final ImageReader reader = newYuvReader;
-                newYuvReader.setOnImageAvailableListener(imageReader -> {
-                    Image image = null;
-                    try {
-                        image = imageReader.acquireLatestImage();
-                        if (image != null) {
-                            onYuvImage(reader, image, creationToken);
-                        }
-                    } catch (Exception e) {
-                        Log.w(TAG, "Önizleme karesi alınamadı", e);
-                    } finally {
-                        closeImageQuietly(image);
-                    }
-                }, bgHandler);
-                yuvReader = newYuvReader;
             }
             if (useRaw && rawSize != null) {
                 newRawReader = ImageReader.newInstance(
@@ -807,22 +869,17 @@ final class Camera2Controller implements CameraController {
             Log.w(TAG, "ImageReader kurulamadı", e);
             closeReaderQuietly(newJpegReader);
             if (jpegReader == newJpegReader) jpegReader = null;
-            closeReaderQuietly(newYuvReader);
-            if (yuvReader == newYuvReader) yuvReader = null;
             closeReaderQuietly(newRawReader);
             if (rawReader == newRawReader) rawReader = null;
             return false;
         }
 
+        // Tek vizör çıktısı SurfaceView yüzeyidir; JPEG/RAW isteğe bağlı ek
+        // still çıktılarıdır (YUV önizleme akışı yoktur).
         List<Surface> outputs = new ArrayList<>();
-        if (previewTarget != null) outputs.add(previewTarget);
+        outputs.add(previewTarget);
         if (newJpegReader != null) outputs.add(newJpegReader.getSurface());
-        if (newYuvReader != null) outputs.add(newYuvReader.getSurface());
         if (newRawReader != null) outputs.add(newRawReader.getSurface());
-        if (outputs.isEmpty()) {
-            closeSessionAndReaders();
-            return false;
-        }
 
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicBoolean abandoned = new AtomicBoolean(false);
@@ -844,8 +901,10 @@ final class Camera2Controller implements CameraController {
                                 return;
                             }
                             session = newSession;
-                            sessionPreviewSurface = previewTarget != null
-                                    && previewTarget.isValid() ? previewTarget : null;
+                            sessionPreviewSurface = previewTarget.isValid()
+                                    ? previewTarget : null;
+                            sessionSurfaceWidth = configuredSurfaceWidth;
+                            sessionSurfaceHeight = configuredSurfaceHeight;
                         }
                         configured.set(true);
                         latch.countDown();
@@ -882,16 +941,15 @@ final class Camera2Controller implements CameraController {
     private void closeSessionAndReaders() {
         CameraCaptureSession oldSession;
         ImageReader oldJpeg;
-        ImageReader oldYuv;
         ImageReader oldRaw;
         synchronized (sessionLock) {
             oldSession = session;
             session = null;
             sessionPreviewSurface = null;
+            sessionSurfaceWidth = 0;
+            sessionSurfaceHeight = 0;
             oldJpeg = jpegReader;
             jpegReader = null;
-            oldYuv = yuvReader;
-            yuvReader = null;
             oldRaw = rawReader;
             rawReader = null;
             repeatingActive = false;
@@ -903,10 +961,6 @@ final class Camera2Controller implements CameraController {
         // Bekleyen RAW görüntüsü varsa sahipliği burada bırak; yazıcı iş
         // parçacığı başladıysa görüntüyü o kapatır (bkz. abandonRawPending).
         abandonRawPending(rawPending);
-        if (oldYuv != null) {
-            try { oldYuv.setOnImageAvailableListener(null, null); }
-            catch (Exception ignored) { }
-        }
         if (oldJpeg != null) {
             try { oldJpeg.setOnImageAvailableListener(null, null); }
             catch (Exception ignored) { }
@@ -920,7 +974,6 @@ final class Camera2Controller implements CameraController {
             try { oldSession.close(); } catch (Exception ignored) { }
         }
         closeReaderQuietly(oldJpeg);
-        closeReaderQuietly(oldYuv);
         closeReaderQuietly(oldRaw);
     }
 
@@ -977,10 +1030,18 @@ final class Camera2Controller implements CameraController {
                 previewRunning = false;
                 return false;
             }
-            // Oturum preview yüzeyi olmadan (ör. yüzey henüz hazır değilken)
-            // kurulduysa veya yüzey yenilendiyse önce oturumu hedefle yeniden kur.
+            // Tek vizör yüzeyi geçerli değilse oturum kurma/tekrarlı istek yok.
+            if (currentSurface == null) {
+                previewRunning = false;
+                torchOn = false;
+                return false;
+            }
+            // Oturum yoksa, vizör yüzeyi yenilendiyse veya SurfaceView sabit
+            // boyutu uygulayıp yüzey çerçevesini değiştirdiyse yeniden kur.
             needRebuild = session == null
-                    || (currentSurface != null && sessionPreviewSurface != currentSurface);
+                    || sessionPreviewSurface == null
+                    || sessionPreviewSurface != currentSurface
+                    || !sessionGeometryMatchesSurface(currentSurface);
         }
         if (needRebuild) {
             HandlerThread thread = bgThread;
@@ -990,7 +1051,8 @@ final class Camera2Controller implements CameraController {
                 mainHandler.post(this::startPreviewInternal);
                 return false;
             }
-            if (!createSessionWithFallback()) return false;
+            int result = createSessionWithFallback();
+            if (result != SESSION_RESULT_CONFIGURED) return false;
         }
         synchronized (sessionLock) {
             CameraDevice dev = device;
@@ -1000,7 +1062,7 @@ final class Camera2Controller implements CameraController {
                 return false;
             }
             if (repeatingActive && previewRunning) return true;
-            if (previewSurface() == null && yuvReader == null) {
+            if (previewSurface() == null) {
                 previewRunning = false;
                 torchOn = false;
                 return false;
@@ -1022,6 +1084,31 @@ final class Camera2Controller implements CameraController {
                 return false;
             }
         }
+    }
+
+    /**
+     * Oturumun kurulduğu yüzey çerçevesi hâlâ geçerli mi? SurfaceView
+     * yerleşimi sabit boyutu uyguladığında çerçeve değişir; oturum yalnızca
+     * bu gerçek değişimde yeniden kurulur (aynı yüzeyde gereksiz kurulum yok).
+     */
+    private boolean sessionGeometryMatchesSurface(Surface currentSurface) {
+        if (currentSurface == null) return false;
+        int fixedW = fixedSurfaceWidth;
+        int fixedH = fixedSurfaceHeight;
+        int[] frame = currentSurfaceFrameSize();
+        if (frame == null) {
+            // Çerçeve okunamıyorsa geometri karşılaştırılamaz; yüzey kimliği
+            // ve oturum kaydı yeterlidir.
+            return true;
+        }
+        if (fixedW > 0 && fixedH > 0
+                && (frame[0] != fixedW || frame[1] != fixedH)) {
+            return false;
+        }
+        int sessionW = sessionSurfaceWidth;
+        int sessionH = sessionSurfaceHeight;
+        return sessionW <= 0 || sessionH <= 0
+                || (frame[0] == sessionW && frame[1] == sessionH);
     }
 
     /** Yalnızca tekrarlı istek çalışıyorsa zoom/flaş tazelenmesi için yeniden kurar. */
@@ -1047,9 +1134,12 @@ final class Camera2Controller implements CameraController {
         CaptureRequest.Builder builder = dev.createCaptureRequest(
                 CameraDevice.TEMPLATE_PREVIEW);
         Surface previewSurface = previewSurface();
-        if (previewSurface != null) builder.addTarget(previewSurface);
-        ImageReader currentYuvReader = yuvReader;
-        if (currentYuvReader != null) builder.addTarget(currentYuvReader.getSurface());
+        if (previewSurface == null) {
+            throw new CameraAccessException(CameraAccessException.CAMERA_ERROR,
+                    "Vizör yüzeyi yok");
+        }
+        // Tekrarlı önizleme isteği yalnızca tek SurfaceView yüzeyini hedefler.
+        builder.addTarget(previewSurface);
         applyCommonRequestSettings(builder, false, flashMode);
         return builder.build();
     }
@@ -1147,88 +1237,6 @@ final class Camera2Controller implements CameraController {
         int left = active.left + (active.width() - cropWidth) / 2;
         int top = active.top + (active.height() - cropHeight) / 2;
         return new Rect(left, top, left + cropWidth, top + cropHeight);
-    }
-
-    // ------------------------------------------------------------------
-    // Önizleme kareleri: YUV_420_888 -> paketlenmiş NV21
-    // ------------------------------------------------------------------
-
-    private void onYuvImage(ImageReader reader, Image image, int creationToken) {
-        if (reader != yuvReader) return;
-        if (creationToken != cameraSession || !previewRunning) return;
-        Listener currentListener = listener;
-        if (currentListener == null) return;
-        int width = image.getWidth();
-        int height = image.getHeight();
-        if (width <= 0 || height <= 0) return;
-        byte[] nv21 = convertYuvToNv21(image, width, height);
-        if (nv21 == null) return;
-        if (creationToken != cameraSession || !previewRunning) return;
-        currentListener.onPreviewFrame(nv21, width, height);
-    }
-
-    /**
-     * YUV_420_888 düzlemlerini (değişken satır/piksel adımıyla) sıkışık
-     * NV21'e (Y düzlemi + V,U aralıklı kroma) çevirir. Dönen tampon
-     * denetleyicide yeniden kullanılır; dinleyici senkron okur.
-     */
-    private byte[] convertYuvToNv21(Image image, int width, int height) {
-        try {
-            Image.Plane[] planes = image.getPlanes();
-            if (planes == null || planes.length != 3) return null;
-            int chromaWidth = (width + 1) / 2;
-            int chromaHeight = (height + 1) / 2;
-            int needed = width * height + chromaWidth * chromaHeight * 2;
-            byte[] out = previewNv21;
-            if (out == null || out.length != needed) {
-                out = new byte[needed];
-                previewNv21 = out;
-            }
-
-            Image.Plane yPlane = planes[0];
-            ByteBuffer yBuffer = yPlane.getBuffer();
-            int yRowStride = yPlane.getRowStride();
-            int yPixelStride = yPlane.getPixelStride();
-            for (int y = 0; y < height; y++) {
-                int srcRow = y * yRowStride;
-                int dstRow = y * width;
-                if (yPixelStride == 1 && yRowStride == width
-                        && yBuffer.remaining() >= (y + 1) * width) {
-                    // Hızlı yol: satır satır toplu kopya.
-                    ByteBuffer row = yBuffer.duplicate();
-                    row.position(srcRow);
-                    row.get(out, dstRow, width);
-                } else {
-                    for (int x = 0; x < width; x++) {
-                        out[dstRow + x] = yBuffer.get(srcRow + x * yPixelStride);
-                    }
-                }
-            }
-
-            Image.Plane uPlane = planes[1];
-            Image.Plane vPlane = planes[2];
-            ByteBuffer uBuffer = uPlane.getBuffer();
-            ByteBuffer vBuffer = vPlane.getBuffer();
-            int uRowStride = uPlane.getRowStride();
-            int uPixelStride = uPlane.getPixelStride();
-            int vRowStride = vPlane.getRowStride();
-            int vPixelStride = vPlane.getPixelStride();
-            int chromaBase = width * height;
-            int chromaRowBytes = chromaWidth * 2;
-            for (int cy = 0; cy < chromaHeight; cy++) {
-                int uSrcRow = cy * uRowStride;
-                int vSrcRow = cy * vRowStride;
-                int dstRow = chromaBase + cy * chromaRowBytes;
-                for (int cx = 0; cx < chromaWidth; cx++) {
-                    out[dstRow + cx * 2] = vBuffer.get(vSrcRow + cx * vPixelStride);
-                    out[dstRow + cx * 2 + 1] = uBuffer.get(uSrcRow + cx * uPixelStride);
-                }
-            }
-            return out;
-        } catch (RuntimeException e) {
-            Log.w(TAG, "YUV->NV21 dönüşümü başarısız", e);
-            return null;
-        }
     }
 
     // ------------------------------------------------------------------
@@ -2266,9 +2274,12 @@ final class Camera2Controller implements CameraController {
         boolean wasRunning = previewRunning;
         ratioWidth = ratio.width;
         ratioHeight = ratio.height;
-        boolean ok = createSessionWithFallback();
-        if (ok && wasRunning) startPreviewInternal();
-        return ok;
+        pendingLevelIndex = -1;
+        pendingPlanKey = null;
+        int result = createSessionWithFallback();
+        if (result == SESSION_RESULT_FAILED) return false;
+        if (result == SESSION_RESULT_CONFIGURED && wasRunning) startPreviewInternal();
+        return true;
     }
 
     @Override
@@ -2377,8 +2388,10 @@ final class Camera2Controller implements CameraController {
         }
         boolean wasRunning = previewRunning;
         if (listener != null) listener.onPreviewWillStop();
-        boolean ok = createSessionWithFallback();
-        if (ok && wasRunning) startPreviewInternal();
+        pendingLevelIndex = -1;
+        pendingPlanKey = null;
+        int result = createSessionWithFallback();
+        if (result == SESSION_RESULT_CONFIGURED && wasRunning) startPreviewInternal();
         return true;
     }
 
