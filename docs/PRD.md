@@ -38,7 +38,7 @@ Kullanıcının filmini seçip deklanşöre basmasından itibaren 2 saniyeden k�
 
 ## 06 Out of Scope (for now)
 - EV (pozlama) manuel kontrolü. (Flaş kapsama alındı: otomatik/açık/kapalı + el feneri modu.)
-- Manuel EV (pozlama) kontrolü ve HDR braketleme. (Camera2 tek kare Aşama 1'de, çoklu kare Aşama 3a'da varsayılan kapalı eklendi; RAW Aşama 4'te deneysel/varsayılan kapalı olarak eklendi; varsayılan legacy.)
+- Manuel EV (pozlama) kontrolü ve HDR braketleme. Varsayılan kamera artık **Camera2**'dir; Legacy seçim arayüzü kaldırıldı.
 - Kendi `.cube` dosyasını içe aktarma arayüzü.
 - Cihaza göre kamera yönlendirme ince ayarı.
 - Wi-Fi paylaşım sunucusu kapsama alındı; bkz. Core Features.

@@ -124,8 +124,8 @@ Durum renkleri:
 - **Liste:** `lofi_surface` zemin, `1dp` `lofi_outline` ayırıcı, basılı satır amber %20; satır `18/12dp` dolgu, `15sp` krem ad + sağda kaynak etiketi.
 - Filtre yok ve arama boşsa 515 filmin tamamı listelenir; seçim sonucu `RESULT_OK` ile döner ve alt bardaki film adını günceller.
 
-**Galeri ekranı (`GalleryActivity`) — GOOGLE PHOTOS İSTİSNASI**
-- Kullanıcı talebiyle bu ekran **açık/beyaz zemin, koyu metin**, yuvarlatılmış kartlar ve minimal chrome kullanır; koyu lofi paleti kamera ve film seçici ekranlarında geçerlidir. İstisna koddaki yorumlarda da belirtilidir.
+**Galeri ekranı (`GalleryActivity`) — KOYU LOFİ TEMASI**
+- Google Photos yerleşimi/davranışı (grid, gün/ay/yıl, hızlı gezinme, Orijinal/Hepsi/Film slider, dahili viewer) korunur; renkler uygulamanın koyu paletine uyarlanır: `#15110E` zemin, `#F2E6D0` metin, `#E8642A` vurgu. Açık tema kullanıcı şikayeti üzerine kaldırıldı; koyu durum/gezinme çubukları kullanılır.
 - Özel recycling `PhotoGrid` (androidx bağımlılığı yok): sabit hücre boyutu, child pool, binary-search görünür aralık, `Scroller` ile fling. Kaydırma sırasında decode yapılmaz; durunca `LruCache`'ten thumbnail alınır ve placeholder → görsel **fade-in** ile geçilir.
 - Yapışkan gün/ay/yıl başlıkları; kare başına tarih/saat etiketi korunur.
 - Pinch ile gün↔ay↔yıl kapsamı `ValueAnimator` ile geçiş yapar, amaçlanan grup çapa olarak korunur (zıplama yok).
@@ -166,7 +166,7 @@ Durum renkleri:
   - "…" yükleniyor/çekiliyor metinlerinde.
 - Şekil ikonlar: `6dp` amber durum noktası (`bg_dot`), oval deklanşör (`bg_shutter_ring`, `bg_shutter`), pill yüzeyler (`bg_chip`, `bg_secondary_button*`).
 - Yeni ikon kütüphanesi eklenmeyecek. Zorunlu bir ikon gerekirse tek renkli (krem veya amber) shape drawable olarak çizilir ve bu bölüme işlenir.
-- Galeri ekranı, kullanıcı talebiyle Google Photos açık temasıdır; bu tek ekran koyu palet istisnasıdır.
+- Galeri ekranı da koyu lofi paletini kullanır; Google Photos kaynağından yalnızca etkileşim ve düzen alınmıştır.
 
 ## 08 Breakpoints
 
