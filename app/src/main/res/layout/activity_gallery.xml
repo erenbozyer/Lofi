@@ -1,27 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    Google Photos görsel dili: açık/beyaz zemin, koyu metin, minimal çubuklar.
-    DESIGN_SYSTEM.md'deki koyu lofi teması bu ekran için bilinçli istisnadır.
+    Google Photos yerleşimi koyu lofi paletiyle: koyu kahve zemin, krem metin,
+    tek amber vurgu (docs/DESIGN_SYSTEM.md).
 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/gallery_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#FFFFFF">
+    android:background="@color/lofi_bg">
 
     <view
         class="com.example.lofi.GalleryActivity$PhotoGrid"
         android:id="@+id/gallery_grid"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#FFFFFF" />
+        android:background="@color/lofi_bg" />
 
     <LinearLayout
         android:id="@+id/gallery_top"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="top"
-        android:background="#FFFFFF"
+        android:background="@color/lofi_bg"
         android:orientation="vertical">
 
         <LinearLayout
@@ -43,7 +43,7 @@
                 android:gravity="center"
                 android:includeFontPadding="false"
                 android:text="‹"
-                android:textColor="#202124"
+                android:textColor="@color/lofi_cream"
                 android:textSize="34sp" />
 
             <LinearLayout
@@ -61,7 +61,7 @@
                     android:fontFamily="sans-serif-medium"
                     android:maxLines="1"
                     android:text="@string/gallery_button"
-                    android:textColor="#202124"
+                    android:textColor="@color/lofi_cream"
                     android:textSize="20sp" />
 
                 <TextView
@@ -72,7 +72,7 @@
                     android:ellipsize="end"
                     android:maxLines="1"
                     android:text="@string/gallery_scope_loading"
-                    android:textColor="#5F6368"
+                    android:textColor="@color/lofi_text_secondary"
                     android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>
@@ -80,7 +80,7 @@
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:background="#E8EAED" />
+            android:background="@color/lofi_outline" />
     </LinearLayout>
 
     <TextView
@@ -92,7 +92,7 @@
         android:paddingLeft="32dp"
         android:paddingRight="32dp"
         android:text="@string/gallery_empty"
-        android:textColor="#5F6368"
+        android:textColor="@color/lofi_text_secondary"
         android:textSize="14sp"
         android:visibility="gone" />
 
@@ -101,7 +101,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:background="#FFFFFF"
+        android:background="@color/lofi_bg"
         android:gravity="center_horizontal"
         android:orientation="vertical"
         android:paddingLeft="24dp"
@@ -111,7 +111,7 @@
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:background="#E8EAED" />
+            android:background="@color/lofi_outline" />
 
         <TextView
             android:id="@+id/gallery_pinch_hint"
@@ -120,7 +120,7 @@
             android:layout_marginTop="12dp"
             android:letterSpacing="0.02"
             android:text="@string/gallery_pinch_hint"
-            android:textColor="#5F6368"
+            android:textColor="@color/lofi_text_muted"
             android:textSize="10sp" />
 
         <FrameLayout
@@ -154,7 +154,7 @@
                     android:gravity="center"
                     android:letterSpacing="0.02"
                     android:text="@string/gallery_filter_original"
-                    android:textColor="#5F6368"
+                    android:textColor="@color/lofi_text_secondary"
                     android:textSize="13sp" />
 
                 <TextView
@@ -166,7 +166,7 @@
                     android:gravity="center"
                     android:letterSpacing="0.02"
                     android:text="@string/gallery_filter_all"
-                    android:textColor="#FFFFFF"
+                    android:textColor="@color/lofi_bg"
                     android:textSize="13sp" />
 
                 <TextView
@@ -178,7 +178,7 @@
                     android:gravity="center"
                     android:letterSpacing="0.02"
                     android:text="@string/gallery_filter_film"
-                    android:textColor="#5F6368"
+                    android:textColor="@color/lofi_text_secondary"
                     android:textSize="13sp" />
             </LinearLayout>
         </FrameLayout>

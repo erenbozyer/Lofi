@@ -21,6 +21,7 @@ import android.media.ImageReader;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.util.Size;
@@ -42,8 +43,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * {@link CameraController} sözleşmesinin Camera2 uygulaması (Aşama 1).
  *
- * <p>Legacy denetleyiciyle yan yana durur; seçim {@code SettingsStore}'daki
- * {@code camera_api} ayarıdır (varsayılan legacy). Bu sınıf hiçbir UI/bağımlılık eklemez:
+ * <p>Camera2 denetleyicisi CameraController sözleşmesinin tek uygulamasıdır
+ * (varsayılan ve tek desteklenen API Camera2'dir). Bu sınıf hiçbir UI/bağımlılık eklemez:
  * {@link CameraManager} ile açılır, {@code YUV_420_888} ImageReader kareleri
  * paketlenmiş NV21'e çevrilip {@link Listener#onPreviewFrame} ile verilir,
  * JPEG ImageReader çıktısı {@link Listener#onJpegCaptured} ile
@@ -107,12 +108,17 @@ final class Camera2Controller implements CameraController {
 
     private final Context context;
     private final Object sessionLock = new Object();
+    /** Oturum yeniden kurulumlarını serileştirir; UI/kamera iş parçacığı yarışını önler. */
+    private final Object sessionSetupLock = new Object();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private volatile HandlerThread bgThread;
     private volatile Handler bgHandler;
 
     private volatile CameraDevice device;
     private volatile CameraCaptureSession session;
+    /** Geçerli oturumun çıktılarına eklenen vizör yüzeyi; yoksa null. */
+    private Surface sessionPreviewSurface;
     private volatile ImageReader jpegReader;
     private volatile ImageReader yuvReader;
     /** Deneysel RAW okuyucu; yalnızca RAW'lı oturum basamağında kurulur. */
@@ -234,8 +240,7 @@ final class Camera2Controller implements CameraController {
 
     @Override
     public void release() {
-        // Nihai kapanış: MainActivity bu denetleyiciyi API geçişinde /
-        // Legacy fallback'te bırakıp atar ya da onPause/onDestroy'da kapatır.
+        // Nihai kapanış: MainActivity onPause/onDestroy'da çağırır.
         // Oturum/cihaz kapatıldıktan sonra arka plan thread'i de kapatılır;
         // aynı örnek open() ile yeniden açılırsa ensureBgHandler() tembel
         // olarak yeni thread kurar (biriken idle thread kalmaz).
@@ -349,15 +354,20 @@ final class Camera2Controller implements CameraController {
 
                 @Override
                 public void onDisconnected(CameraDevice cameraDevice) {
-                    try { cameraDevice.close(); } catch (Exception ignored) { }
-                    errorDetail.compareAndSet(null, "Kamera bağlantısı koptu");
+                    if (!handleRuntimeDeviceFailure(cameraDevice, "Kamera bağlantısı koptu")) {
+                        try { cameraDevice.close(); } catch (Exception ignored) { }
+                        errorDetail.compareAndSet(null, "Kamera bağlantısı koptu");
+                    }
                     latch.countDown();
                 }
 
                 @Override
                 public void onError(CameraDevice cameraDevice, int error) {
-                    try { cameraDevice.close(); } catch (Exception ignored) { }
-                    errorDetail.compareAndSet(null, "Kamera açılış hatası: " + error);
+                    String openDetail = "Kamera açılış hatası: " + error;
+                    if (!handleRuntimeDeviceFailure(cameraDevice, "Kamera hatası: " + error)) {
+                        try { cameraDevice.close(); } catch (Exception ignored) { }
+                        errorDetail.compareAndSet(null, openDetail);
+                    }
                     latch.countDown();
                 }
             };
@@ -387,9 +397,20 @@ final class Camera2Controller implements CameraController {
             zoomRatio = 1f;
 
             boolean configured = createSessionWithFallback();
-            if (configured) startPreviewInternal();
-            // Vizör kurulamasa bile kamera açıldıysa legacy gibi true döner;
-            // boyutlar createSessionWithFallback içinde zaten seçilmiştir.
+            if (!configured) {
+                // Vizörsüz/oturumsuz açık kamera bırakılmaz: cihazı kapatıp
+                // hatayı bildir; MainActivity Legacy'ye düşmeden kapalı kalır.
+                Log.w(TAG, "Kamera oturumu kurulamadı");
+                releaseBrokenCamera();
+                if (listener != null) listener.onCameraError("Kamera oturumu kurulamadı");
+                return false;
+            }
+            if (!startPreviewInternal()) {
+                Log.w(TAG, "Vizör başlatılamadı");
+                releaseBrokenCamera();
+                if (listener != null) listener.onCameraError("Vizör başlatılamadı");
+                return false;
+            }
             return true;
         } catch (Exception e) {
             Log.e(TAG, "Kamera açılamadı", e);
@@ -398,6 +419,32 @@ final class Camera2Controller implements CameraController {
             if (listener != null) listener.onCameraError(detail);
             return false;
         }
+    }
+
+    /**
+     * Açıldıktan sonra cihaz bağlantısı kopar veya hata verirse durumu
+     * temizler ve dinleyiciye ana iş parçacığında bildirir. İlk açılış
+     * sırasındaki hatalarda {@code false} döner (çağıran latch/errorDetail
+     * yolunu işletir).
+     */
+    private boolean handleRuntimeDeviceFailure(CameraDevice cameraDevice, String detail) {
+        boolean current;
+        synchronized (sessionLock) {
+            current = device == cameraDevice;
+        }
+        if (!current) return false;
+        Log.w(TAG, detail);
+        releaseInternal(false);
+        final int failedSession = cameraSession;
+        final Listener currentListener = listener;
+        if (currentListener != null) {
+            mainHandler.post(() -> {
+                if (cameraSession == failedSession && device == null) {
+                    currentListener.onCameraError(detail);
+                }
+            });
+        }
+        return true;
     }
 
     private void releaseBrokenCamera() {
@@ -597,6 +644,12 @@ final class Camera2Controller implements CameraController {
         levels.add(new int[]{useJpeg, useYuv, swap, useRaw});
     }
 
+    private boolean createSessionWithFallback() {
+        synchronized (sessionSetupLock) {
+            return createSessionWithFallbackInternal();
+        }
+    }
+
     /**
      * Boyutları seçer ve ilk kurulan basamakta durarak oturum kurar.
      * Basamaklar: yüzey+JPEG+YUV (takaslı yüzey), aynı birleşim takassız
@@ -604,7 +657,7 @@ final class Camera2Controller implements CameraController {
      *
      * @return bir oturum kurulduysa true
      */
-    private boolean createSessionWithFallback() {
+    private boolean createSessionWithFallbackInternal() {
         List<SizeWH> jpegSizes = new ArrayList<>();
         List<SizeWH> yuvSizes = new ArrayList<>();
         List<SizeWH> surfaceSizes = new ArrayList<>();
@@ -701,8 +754,8 @@ final class Camera2Controller implements CameraController {
         CameraDevice dev = device;
         if (dev == null) return false;
 
-        Surface previewSurface = previewSurface();
-        if (previewSurface != null && preview != null) {
+        final Surface previewTarget = previewSurface();
+        if (previewTarget != null && preview != null) {
             int surfaceW = swapSurface ? preview.height : preview.width;
             int surfaceH = swapSurface ? preview.width : preview.height;
             try {
@@ -762,7 +815,7 @@ final class Camera2Controller implements CameraController {
         }
 
         List<Surface> outputs = new ArrayList<>();
-        if (previewSurface != null) outputs.add(previewSurface);
+        if (previewTarget != null) outputs.add(previewTarget);
         if (newJpegReader != null) outputs.add(newJpegReader.getSurface());
         if (newYuvReader != null) outputs.add(newYuvReader.getSurface());
         if (newRawReader != null) outputs.add(newRawReader.getSurface());
@@ -778,13 +831,21 @@ final class Camera2Controller implements CameraController {
                 new CameraCaptureSession.StateCallback() {
                     @Override
                     public void onConfigured(CameraCaptureSession newSession) {
-                        if (abandoned.get()) {
+                        if (abandoned.get() || device != dev
+                                || cameraSession != creationToken) {
                             try { newSession.close(); } catch (Exception ignored) { }
                             latch.countDown();
                             return;
                         }
                         synchronized (sessionLock) {
+                            if (device != dev || cameraSession != creationToken) {
+                                try { newSession.close(); } catch (Exception ignored) { }
+                                latch.countDown();
+                                return;
+                            }
                             session = newSession;
+                            sessionPreviewSurface = previewTarget != null
+                                    && previewTarget.isValid() ? previewTarget : null;
                         }
                         configured.set(true);
                         latch.countDown();
@@ -826,6 +887,7 @@ final class Camera2Controller implements CameraController {
         synchronized (sessionLock) {
             oldSession = session;
             session = null;
+            sessionPreviewSurface = null;
             oldJpeg = jpegReader;
             jpegReader = null;
             oldYuv = yuvReader;
@@ -908,6 +970,28 @@ final class Camera2Controller implements CameraController {
     }
 
     private boolean startPreviewInternal() {
+        Surface currentSurface = previewSurface();
+        boolean needRebuild;
+        synchronized (sessionLock) {
+            if (device == null) {
+                previewRunning = false;
+                return false;
+            }
+            // Oturum preview yüzeyi olmadan (ör. yüzey henüz hazır değilken)
+            // kurulduysa veya yüzey yenilendiyse önce oturumu hedefle yeniden kur.
+            needRebuild = session == null
+                    || (currentSurface != null && sessionPreviewSurface != currentSurface);
+        }
+        if (needRebuild) {
+            HandlerThread thread = bgThread;
+            if (thread != null && Looper.myLooper() == thread.getLooper()) {
+                // onConfigured aynı HandlerThread'e gelir; burada latch beklemek
+                // kilitlenir. Yeniden kurulumu ana iş parçacığına devret.
+                mainHandler.post(this::startPreviewInternal);
+                return false;
+            }
+            if (!createSessionWithFallback()) return false;
+        }
         synchronized (sessionLock) {
             CameraDevice dev = device;
             CameraCaptureSession currentSession = session;

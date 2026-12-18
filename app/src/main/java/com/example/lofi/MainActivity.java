@@ -29,6 +29,7 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -89,11 +90,10 @@ public class MainActivity extends Activity {
 
         @Override
         public void onCameraError(String detail) {
-            if (detail == null) {
-                setStatus(getString(R.string.status_no_camera));
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                uiHandler.post(() -> handleCameraError(detail));
             } else {
-                updateZoomUi();
-                setStatus(getString(R.string.status_camera_error, detail));
+                handleCameraError(detail);
             }
         }
 
@@ -177,14 +177,15 @@ public class MainActivity extends Activity {
     private FilmLibrary library;
     private FilmLibrary.Entry recipe;
     private boolean busy;
+    private boolean filmSelectionStatusPending;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         settings = new SettingsStore(this);
-        controller = settings.isCamera2Enabled()
-                ? new Camera2Controller(this) : new LegacyCameraController(this);
+        // Kamera API'si yalnızca Camera2'dir; Legacy'ye sessiz düşüş yoktur.
+        controller = new Camera2Controller(this);
         loadStoredSettings();
         shareServer = new ShareServer(this);
 
@@ -212,12 +213,13 @@ public class MainActivity extends Activity {
         preview.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
-                openCamera();
+                if (controller != null && controller.isOpen()) restartPreview();
+                else openCamera();
             }
 
             @Override
             public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                if (controller.isOpen() && !busy) restartPreview();
+                if (controller != null && controller.isOpen() && !busy) restartPreview();
             }
 
             @Override
@@ -599,15 +601,22 @@ public class MainActivity extends Activity {
             try {
                 final FilmLibrary lib = FilmLibrary.getShared(getApplicationContext());
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     library = lib;
                     recipe = findDefaultFilm(lib);
                     updateFilmInfo();
-                    setStatus(getString(R.string.status_ready));
-                    setShutterReady(true);
+                    if (controller != null && controller.isOpen()) {
+                        if (!filmSelectionStatusPending) {
+                            setStatus(getString(R.string.status_ready));
+                        }
+                        filmSelectionStatusPending = false;
+                        setShutterReady(true);
+                    }
                 });
             } catch (final Exception e) {
                 Log.e(TAG, "Film kataloğu yüklenemedi", e);
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     String detail = e.getMessage() == null ? e.toString() : e.getMessage();
                     setStatus(getString(R.string.status_catalog_error, detail));
                 });
@@ -679,8 +688,11 @@ public class MainActivity extends Activity {
         if (chosen == null) chosen = library.findByName(name);
         if (chosen == null) return;
 
+        // Yalnızca çekim tarifi değişir: kamera oturumu, vizör veya ayarlar
+        // burada yeniden kurulmaz/yapılandırılmaz.
         recipe = chosen;
         updateFilmInfo();
+        filmSelectionStatusPending = true;
         setStatus(getString(R.string.next_frame, chosen.name));
     }
 
@@ -742,7 +754,7 @@ public class MainActivity extends Activity {
 
     private void showGallery() {
         startActivity(new Intent(this, GalleryActivity.class));
-        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+        overridePendingTransition(R.anim.gallery_enter, android.R.anim.fade_out);
     }
 
     private final class GalleryAdapter extends BaseAdapter {
@@ -858,13 +870,17 @@ public class MainActivity extends Activity {
     private void openCamera() {
         if (controller == null || controller.isOpen()) return;
         if (!hasCameraPermission()) return;
-        if (preview == null) return;
+        if (!hasUsablePreviewSurface()) return;
 
         if (!tryOpenCurrentController()) {
-            if (controller instanceof Camera2Controller
-                    && settings != null && settings.isCamera2Enabled()) {
-                fallbackToLegacyController();
-            }
+            // Camera2-only: Legacy'ye sessiz düşüş yoktur. Hata durum satırında
+            // kalır, vizör kapalı kalır; bir sonraki yüzey/yaşam döngüsü
+            // olayında yeniden denenir.
+            busy = false;
+            pendingCapture = null;
+            filmSelectionStatusPending = false;
+            setShutterReady(false);
+            updateZoomUi();
             return;
         }
         postOpenSync();
@@ -883,26 +899,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    /**
-     * Camera2 açılamazsa Legacy'ye geri düşer: ayarı {@code "legacy"} yapar,
-     * yeni denetleyiciyi kurar ve açmayı bir kez dener. Legacy de açılamazsa
-     * {@code tryOpenCurrentController} hata durumunu zaten göstermiştir.
-     */
-    private void fallbackToLegacyController() {
-        settings.setCameraApi(SettingsStore.CAMERA_API_LEGACY);
-        zoomRatio = 1f;
-        try {
-            controller.release();
-        } catch (Exception e) {
-            Log.w(TAG, "Camera2 bırakılamadı", e);
-        }
-        controller = new LegacyCameraController(this);
-        if (tryOpenCurrentController()) {
-            postOpenSync();
-            setStatus(getString(R.string.camera_api_fallback));
-        } else {
-            updateZoomUi();
-        }
+    private boolean hasUsablePreviewSurface() {
+        if (preview == null) return false;
+        SurfaceHolder holder = preview.getHolder();
+        if (holder == null) return false;
+        Surface surface = holder.getSurface();
+        return surface != null && surface.isValid();
     }
 
     private CameraController.Config buildConfig() {
@@ -917,7 +919,15 @@ public class MainActivity extends Activity {
     private void postOpenSync() {
         syncFromController();
         updateZoomUi();
-        if (library != null && recipe != null) setShutterReady(true);
+        if (library != null && recipe != null) {
+            setShutterReady(true);
+            if (filmSelectionStatusPending) {
+                // Film seçiciden dönerken yazılan "Sıradaki kare" mesajı korunur.
+                filmSelectionStatusPending = false;
+            } else {
+                setStatus(getString(R.string.status_ready));
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -945,50 +955,6 @@ public class MainActivity extends Activity {
         if (controller != null) controller.setOrientationDegrees(normalized);
         updatePreviewLayout();
         if (controller != null && controller.isOpen()) restartPreview();
-        fillCameraMenu();
-    }
-
-    /**
-     * Kamera API seçimini kaydeder ve anında geçiş yapar: eski denetleyici
-     * bırakılır, yeni denetleyici kurulup {@code openCamera} ile açılır.
-     * Çekim veya geri sayım sürerken reddedilir; Camera2 açılamazsa
-     * {@link #fallbackToLegacyController()} Legacy'ye dönüp ayarı günceller.
-     */
-    private void selectCameraApi(String api) {
-        String normalized = SettingsStore.normalizeCameraApi(api);
-        boolean wantCamera2 = SettingsStore.CAMERA_API_CAMERA2.equals(normalized);
-        if (settings == null || wantCamera2 == settings.isCamera2Enabled()) {
-            fillCameraMenu();
-            return;
-        }
-        if (busy || countdownActive) {
-            setStatus(getString(R.string.camera_api_busy));
-            return;
-        }
-        setShutterReady(false);
-        if (controller != null) {
-            try {
-                controller.release();
-            } catch (Exception e) {
-                Log.w(TAG, "Eski kamera denetleyicisi bırakılamadı", e);
-            }
-        }
-        settings.setCameraApi(normalized);
-        controller = wantCamera2
-                ? new Camera2Controller(this) : new LegacyCameraController(this);
-        zoomRatio = 1f;
-        pendingCapture = null;
-        openCamera();
-        boolean attempted = hasCameraPermission() && preview != null;
-        if (settings.isCamera2Enabled() == wantCamera2
-                && !(attempted && !controller.isOpen())) {
-            // Açılış denenip başarısız olduysa hata durumu korunur; ayar
-            // yalnızca seçildiğinde (izin/yüzey yokken) seçim mesajı gösterilir.
-            setStatus(getString(wantCamera2
-                    ? R.string.camera_api_camera2_status
-                    : R.string.camera_api_legacy_status));
-        }
-        updateZoomUi();
         fillCameraMenu();
     }
 
@@ -1200,8 +1166,6 @@ public class MainActivity extends Activity {
         cameraMenuContent.removeAllViews();
         addMenuSection(cameraMenuContent, R.string.camera_section_lens,
                 buildLensChips(), true);
-        addMenuSection(cameraMenuContent, R.string.camera_section_api,
-                buildCameraApiSection(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_ratio,
                 buildRatioChips(), false);
         addMenuSection(cameraMenuContent, R.string.camera_section_orientation,
@@ -1247,29 +1211,6 @@ public class MainActivity extends Activity {
             return menuEmpty(getString(R.string.camera_lens_none));
         }
         return chipRow(chips);
-    }
-
-    private View buildCameraApiSection() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-
-        boolean camera2 = settings != null && settings.isCamera2Enabled();
-        List<TextView> chips = new ArrayList<>();
-        chips.add(menuChip(getString(R.string.camera_api_legacy), !camera2, true,
-                () -> selectCameraApi(SettingsStore.CAMERA_API_LEGACY)));
-        chips.add(menuChip(getString(R.string.camera_api_camera2), camera2, true,
-                () -> selectCameraApi(SettingsStore.CAMERA_API_CAMERA2)));
-        box.addView(chipRow(chips), new LinearLayout.LayoutParams(MP, WC));
-
-        if (camera2) {
-            TextView hint = text(getString(R.string.camera_api_experimental), 11,
-                    c(R.color.lofi_text_muted), null);
-            LinearLayout.LayoutParams hintLp =
-                    new LinearLayout.LayoutParams(MP, WC);
-            hintLp.topMargin = dp(4);
-            box.addView(hint, hintLp);
-        }
-        return box;
     }
 
     private View buildRatioChips() {
@@ -1667,7 +1608,25 @@ public class MainActivity extends Activity {
         // Kamera oturumu bitti; eski bir yakalama geri çağrısı kalan olsa bile
         // yeni oturumun deklanşörünü kilitlemesin.
         busy = false;
+        pendingCapture = null;
+        setShutterReady(false);
         updateZoomUi();
+    }
+
+    /** Denetleyiciden gelen açılış/oturum hatasını güvenli biçimde durum satırına yazar. */
+    private void handleCameraError(String detail) {
+        if (isFinishing() || isDestroyed()) return;
+        busy = false;
+        pendingCapture = null;
+        filmSelectionStatusPending = false;
+        stopCountdown();
+        setShutterReady(false);
+        updateZoomUi();
+        if (detail == null || detail.trim().isEmpty()) {
+            setStatus(getString(R.string.status_no_camera));
+        } else {
+            setStatus(getString(R.string.status_camera_error, detail));
+        }
     }
 
     /**
@@ -1675,11 +1634,12 @@ public class MainActivity extends Activity {
      */
     private boolean startPreviewSafely() {
         if (controller == null || !controller.isOpen() || preview == null) return false;
+        if (!hasUsablePreviewSurface()) return false;
         return controller.startPreview();
     }
 
     private void restartPreview() {
-        if (controller == null || !controller.isOpen() || isFinishing()) return;
+        if (controller == null || !controller.isOpen() || isFinishing() || isDestroyed()) return;
         startPreviewSafely();
     }
 
@@ -1803,9 +1763,19 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (library != null && recipe != null && hasCameraPermission() && hasStoragePermission())
+        // Film seçiciden dönerken durum satırındaki "Sıradaki kare" mesajı
+        // açılış tamamlanana kadar korunur; bayrağı açılış postOpenSync tüketir.
+        if (!filmSelectionStatusPending && library != null && recipe != null
+                && hasCameraPermission() && hasStoragePermission()) {
             setStatus(getString(R.string.status_ready));
-        if (preview != null && preview.getHolder().getSurface() != null) openCamera();
+        }
+        if (controller != null && controller.isOpen()) {
+            // Kamera zaten açıksa bekleyen bayrak bayat kalmasın.
+            filmSelectionStatusPending = false;
+            if (hasUsablePreviewSurface()) restartPreview();
+        } else if (hasUsablePreviewSurface()) {
+            openCamera();
+        }
         updateZoomUi();
     }
 

@@ -11,7 +11,6 @@ import android.content.Context;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Typeface;
@@ -69,9 +68,10 @@ import java.util.concurrent.Future;
 /**
  * Uygulama içi galeri.
  *
- * <p>Görsel dil Google Photos'tan esinlenmiştir: açık/beyaz zemin, koyu metin,
- * yapışkan gün başlıkları ve düzenli kare ızgara. {@code docs/DESIGN_SYSTEM.md}
- * içindeki koyu lofi teması bu ekran için bilinçli istisnadır.</p>
+ * <p>Yerleşim ve davranış Google Photos'tan esinlenmiştir: yapışkan gün
+ * başlıkları, düzenli kare ızgara ve minimal çubuklar. Renkler
+ * {@code docs/DESIGN_SYSTEM.md} koyu lofi paletidir: koyu kahve zemin,
+ * krem metin, tek amber vurgu.</p>
  *
  * <p>Pictures/Lofi albümündeki ORIG_ (orijinal) ve LOFI_ (film efektli)
  * görselleri MediaStore'dan okur; gün/ay/yıl grupları hâlinde gösterir.
@@ -101,11 +101,16 @@ public class GalleryActivity extends Activity {
     private static final int MP = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WC = ViewGroup.LayoutParams.WRAP_CONTENT;
 
-    // Google Photos görsel dili — bu ekran için koyu temanın bilinçli istisnası.
-    private static final int COLOR_BG = 0xFFFFFFFF;
-    private static final int COLOR_TEXT = 0xFF202124;
-    private static final int COLOR_TEXT_SECONDARY = 0xFF5F6368;
-    private static final int COLOR_VIEWER_BG = 0xFF000000;
+    // Koyu lofi paleti (docs/DESIGN_SYSTEM.md); Google Photos yerleşimi korunur.
+    private static final int COLOR_BG = 0xFF15110E;
+    private static final int COLOR_TEXT = 0xFFF2E6D0;
+    private static final int COLOR_TEXT_SECONDARY = 0xB3F2E6D0;
+    private static final int COLOR_VIEWER_BG = 0xFF15110E;
+    private static final int COLOR_ACCENT = 0xFFE8642A;
+    // Amber thumb üzerindeki seçili etiket: koyu zemin yüksek kontrast verir.
+    private static final int COLOR_ON_ACCENT = 0xFF15110E;
+    private static final int COLOR_RAIL_MUTED = 0x80F2E6D0;
+    private static final int COLOR_RAIL_OUTLINE = 0x33F2E6D0;
 
     private FrameLayout root;
     private LinearLayout topBar;
@@ -124,8 +129,8 @@ public class GalleryActivity extends Activity {
     private List<Photo> visiblePhotos = new ArrayList<>();
     private List<Group> groups = new ArrayList<>();
     private List<GridEntry> entries = new ArrayList<>();
-    private final Map<Long, Integer> visibleIndex = new HashMap<>();
-    private final List<Integer> groupEntryStarts = new ArrayList<>();
+    private Map<Long, Integer> visibleIndex = new HashMap<>();
+    private List<Integer> groupEntryStarts = new ArrayList<>();
 
     private int scope = SCOPE_DAY;
     private int filter = FILTER_ALL;
@@ -133,11 +138,18 @@ public class GalleryActivity extends Activity {
     private long lastScopeChange;
 
     private ExecutorService io;
+    // Filtre/kapsam grubu kurulumu tek arka plan iş parçacığında sırayla yapılır;
+    // thumbnail decode havuzuyla yarışmaz.
+    private ExecutorService dataIo;
     // Viewer tam boy decode'u thumbnail'larla aynı havuza girmez; onlarca
     // küçük resmin arkasında beklemez. Aktivite ömrüne bağlıdır, viewer
     // kapanışında kapatılmaz (bkz. onDestroy).
     private ExecutorService viewerIo;
     private Handler main;
+    private int rebuildGeneration;
+    private boolean gridOutRunning;
+    private GalleryData pendingData;
+    private long pendingAnchorMillis;
     private LruCache<Long, Bitmap> thumbCache;
     private LruCache<Long, Bitmap> fullCache;
     private final Set<Long> pendingThumbs = new HashSet<>();
@@ -148,9 +160,6 @@ public class GalleryActivity extends Activity {
     private int fullTarget;
     private int tileSize;
 
-    private SimpleDateFormat dayTitle;
-    private SimpleDateFormat monthTitle;
-    private SimpleDateFormat yearTitle;
     private SimpleDateFormat dayClock;
     private SimpleDateFormat monthClock;
     private SimpleDateFormat yearClock;
@@ -181,7 +190,7 @@ public class GalleryActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         applySystemBarTheme(true);
-        getWindow().setBackgroundDrawableResource(android.R.color.white);
+        getWindow().setBackgroundDrawableResource(R.color.lofi_bg);
 
         setContentView(R.layout.activity_gallery);
 
@@ -202,6 +211,7 @@ public class GalleryActivity extends Activity {
         initCaches();
         io = Executors.newFixedThreadPool(
                 Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())));
+        dataIo = Executors.newSingleThreadExecutor();
         viewerIo = Executors.newFixedThreadPool(2);
         main = new Handler(Looper.getMainLooper());
 
@@ -239,25 +249,9 @@ public class GalleryActivity extends Activity {
         loadPhotos();
     }
 
-    // Formatter'lar yalnızca ilk kullanıldıkları kapsamda oluşur; onCreate'te
-    // hepsi birden kurulmaz (kullanılmayan kapsamlar hiç oluşmaz). Rail'in 3
-    // formatter'ı kaldırıldı, etiketler group.title'dan türetilir. Hepsi
-    // yalnızca ana iş parçacığından (bind/rebuild/viewer) erişilir.
-    private SimpleDateFormat getDayTitle() {
-        if (dayTitle == null) dayTitle = new SimpleDateFormat("dd MMMM yyyy", new Locale("tr", "TR"));
-        return dayTitle;
-    }
-
-    private SimpleDateFormat getMonthTitle() {
-        if (monthTitle == null) monthTitle = new SimpleDateFormat("MMMM yyyy", new Locale("tr", "TR"));
-        return monthTitle;
-    }
-
-    private SimpleDateFormat getYearTitle() {
-        if (yearTitle == null) yearTitle = new SimpleDateFormat("yyyy", new Locale("tr", "TR"));
-        return yearTitle;
-    }
-
+    // Saat/damga formatter'ları yalnızca ilk kullanıldıkları kapsamda oluşur
+    // ve yalnızca ana iş parçacığından (bind/viewer) erişilir. Grup başlıkları
+    // arka plan kurulumunda ayrı yerel formatter ile üretilir.
     private SimpleDateFormat getDayClock() {
         if (dayClock == null) dayClock = new SimpleDateFormat("HH:mm", new Locale("tr", "TR"));
         return dayClock;
@@ -333,13 +327,13 @@ public class GalleryActivity extends Activity {
         long anchor = currentAnchorMillis();
         filter = which;
         moveFilterThumb(true);
-        animateGridTransition(() -> rebuild(anchor));
+        requestRebuild(anchor, true);
     }
 
     private void styleFilter() {
         for (int i = 0; i < FILTER_COUNT; i++) {
             boolean selected = i == filter;
-            filterLabels[i].setTextColor(selected ? Color.WHITE : COLOR_TEXT_SECONDARY);
+            filterLabels[i].setTextColor(selected ? COLOR_ON_ACCENT : COLOR_TEXT_SECONDARY);
             filterLabels[i].setTypeface(medium());
         }
     }
@@ -359,7 +353,7 @@ public class GalleryActivity extends Activity {
         float target = (float) segment * filter;
         final int[] targetColors = new int[FILTER_COUNT];
         for (int i = 0; i < FILTER_COUNT; i++) {
-            targetColors[i] = i == filter ? Color.WHITE : COLOR_TEXT_SECONDARY;
+            targetColors[i] = i == filter ? COLOR_ON_ACCENT : COLOR_TEXT_SECONDARY;
         }
         if (filterAnimator != null) filterAnimator.cancel();
         if (!animate) {
@@ -513,8 +507,7 @@ public class GalleryActivity extends Activity {
                 loading = false;
                 allPhotos.clear();
                 allPhotos.addAll(loaded);
-                rebuild(0L);
-                startGridFadeIn();
+                requestRebuild(0L, false);
                 if (queryFailed) {
                     Toast.makeText(GalleryActivity.this,
                             R.string.gallery_error, Toast.LENGTH_SHORT).show();
@@ -555,23 +548,81 @@ public class GalleryActivity extends Activity {
         return result;
     }
 
-    private void rebuild(long anchorMillis) {
-        List<Photo> next = new ArrayList<>();
-        for (Photo photo : allPhotos) {
-            if (matchesFilter(photo)) next.add(photo);
+    /**
+     * Filtre/kapsam değişimini arka planda kurar. Aynı anda yalnızca son istek
+     * uygulanır (nesil denetimi); ızgara istenirse önce söner, veri hazır
+     * olduğunda fade-in ile açılır.
+     */
+    private void requestRebuild(long anchorMillis, boolean fadeOut) {
+        final int generation = ++rebuildGeneration;
+        pendingData = null;
+        final List<Photo> snapshot = new ArrayList<>(allPhotos);
+        final int filterSnapshot = filter;
+        final int scopeSnapshot = scope;
+        if (fadeOut && grid != null && grid.getWidth() > 0 && grid.getAlpha() > 0.01f) {
+            startGridFadeOut(generation);
+        } else {
+            if (gridTransition != null) {
+                gridTransition.cancel();
+                gridTransition = null;
+            }
+            gridOutRunning = false;
         }
-        List<Group> nextGroups = buildGroups(next);
-        visiblePhotos = next;
-        groups = nextGroups;
-        entries = buildEntries(nextGroups);
-        visibleIndex.clear();
-        for (int i = 0; i < visiblePhotos.size(); i++) {
-            visibleIndex.put(visiblePhotos.get(i).id, i);
+        if (dataIo == null || dataIo.isShutdown()) return;
+        try {
+            dataIo.execute(() -> {
+                if (generation != rebuildGeneration) return;
+                final GalleryData data = buildData(
+                        snapshot, filterSnapshot, scopeSnapshot, anchorMillis);
+                main.post(() -> {
+                    if (!isAlive() || generation != rebuildGeneration) return;
+                    if (gridOutRunning) {
+                        pendingData = data;
+                        pendingAnchorMillis = anchorMillis;
+                    } else {
+                        applyData(data, anchorMillis);
+                        startGridFadeIn();
+                    }
+                });
+            });
+        } catch (RuntimeException ignored) {
+            // Aktivite kapanırken yeni iş kabul edilmez.
         }
+    }
+
+    /** Filtre/kapsam/ızgara verisini tek geçişte, ana iş parçacığı dışında kurar. */
+    private static GalleryData buildData(List<Photo> photos, int filter, int scope,
+                                         long anchorMillis) {
+        List<Photo> visible = new ArrayList<>();
+        for (Photo photo : photos) {
+            if (matchesFilter(photo, filter)) visible.add(photo);
+        }
+        List<Group> nextGroups = buildGroups(visible, scope);
+        List<GridEntry> nextEntries = new ArrayList<>();
+        List<Integer> nextStarts = buildEntries(nextGroups, nextEntries);
+        Map<Long, Integer> index = new HashMap<>();
+        for (int i = 0; i < visible.size(); i++) {
+            index.put(visible.get(i).id, i);
+        }
+        int anchorGroup = 0;
+        if (anchorMillis > 0L && !nextGroups.isEmpty()) {
+            anchorGroup = groupIndexForDate(nextGroups, anchorMillis);
+        }
+        return new GalleryData(visible, nextGroups, nextEntries, index, nextStarts,
+                anchorGroup);
+    }
+
+    /** Arka planda hazırlanan veriyi ana iş parçacığında tek seferde uygular. */
+    private void applyData(GalleryData data, long anchorMillis) {
+        visiblePhotos = data.visiblePhotos;
+        groups = data.groups;
+        entries = data.entries;
+        visibleIndex = data.visibleIndex;
+        groupEntryStarts = data.groupEntryStarts;
         grid.setItems(entries);
         int anchorGroup = 0;
         if (anchorMillis > 0L && !groups.isEmpty()) {
-            anchorGroup = groupIndexForDate(anchorMillis);
+            anchorGroup = data.anchorGroup;
             if (anchorGroup >= 0 && anchorGroup < groupEntryStarts.size()) {
                 grid.scrollToEntry(groupEntryStarts.get(anchorGroup), false);
             }
@@ -581,19 +632,29 @@ public class GalleryActivity extends Activity {
         updateRail(anchorGroup);
     }
 
-    private boolean matchesFilter(Photo photo) {
+    private static boolean matchesFilter(Photo photo, int filter) {
         if (filter == FILTER_ORIGINAL) return photo.original;
         if (filter == FILTER_FILM) return photo.film;
         return true;
     }
 
-    private List<Group> buildGroups(List<Photo> photos) {
+    private static List<Group> buildGroups(List<Photo> photos, int scope) {
         // Sirali (DATE_ADDED DESC) listede ayni kovadaki fotolar yanyana gelir:
         // son kovanin [bucketStart, bucketEnd) araligindaki foto Calendar/
         // format/String.format adimlarinin hicbirine girmeden dogrudan gruba
         // eklenir. Aralik disinda kalinca Calendar bir kez calisir; baslik yalniz
         // YENI grup olusurken formatlanir. Map semantiği (dagink ayni gunun tek
         // grupta birlesmesi) Integer anahtarla aynen korunur.
+        // Baslik formatter'i yalnizca bu arka plan çağrısına aittir (thread-safe
+        // olmayan SimpleDateFormat ana iş parçacığıyla paylaşılmaz).
+        SimpleDateFormat titleFormat;
+        if (scope == SCOPE_MONTH) {
+            titleFormat = new SimpleDateFormat("MMMM yyyy", new Locale("tr", "TR"));
+        } else if (scope == SCOPE_YEAR) {
+            titleFormat = new SimpleDateFormat("yyyy", new Locale("tr", "TR"));
+        } else {
+            titleFormat = new SimpleDateFormat("dd MMMM yyyy", new Locale("tr", "TR"));
+        }
         LinkedHashMap<Integer, Group> map = new LinkedHashMap<>();
         Calendar calendar = Calendar.getInstance();
         Group cachedGroup = null;
@@ -631,15 +692,7 @@ public class GalleryActivity extends Activity {
 
             Group group = map.get(key);
             if (group == null) {
-                Date date = new Date(millis);
-                String title;
-                if (scope == SCOPE_MONTH) {
-                    title = getMonthTitle().format(date);
-                } else if (scope == SCOPE_YEAR) {
-                    title = getYearTitle().format(date);
-                } else {
-                    title = getDayTitle().format(date);
-                }
+                String title = titleFormat.format(new Date(millis));
                 group = new Group(String.valueOf(key), title, millis);
                 map.put(key, group);
             }
@@ -649,25 +702,25 @@ public class GalleryActivity extends Activity {
         return new ArrayList<>(map.values());
     }
 
-    private List<GridEntry> buildEntries(List<Group> groupList) {
-        List<GridEntry> result = new ArrayList<>();
-        groupEntryStarts.clear();
+    private static List<Integer> buildEntries(List<Group> groupList,
+                                              List<GridEntry> result) {
+        List<Integer> starts = new ArrayList<>();
         for (int g = 0; g < groupList.size(); g++) {
             Group group = groupList.get(g);
-            groupEntryStarts.add(result.size());
+            starts.add(result.size());
             result.add(GridEntry.header(g, group.title));
             for (int start = 0; start < group.photos.size(); start += COLUMNS) {
                 int end = Math.min(start + COLUMNS, group.photos.size());
                 result.add(GridEntry.row(g, new ArrayList<>(group.photos.subList(start, end))));
             }
         }
-        return result;
+        return starts;
     }
 
-    private int groupIndexForDate(long millis) {
+    private static int groupIndexForDate(List<Group> list, long millis) {
         int target = 0;
-        for (int i = 0; i < groups.size(); i++) {
-            if (groups.get(i).dateMillis <= millis) target = i;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).dateMillis <= millis) target = i;
             else break;
         }
         return target;
@@ -692,21 +745,16 @@ public class GalleryActivity extends Activity {
         lastScopeChange = now;
         long anchor = currentAnchorMillis();
         scope = next;
-        animateGridTransition(() -> rebuild(anchor));
+        requestRebuild(anchor, true);
     }
 
-    private void animateGridTransition(final Runnable change) {
-        if (grid == null) {
-            change.run();
-            return;
-        }
-        if (grid.getWidth() == 0) {
-            change.run();
-            startGridFadeIn();
-            return;
-        }
+    /** Izgarayı söndürür; veri hazırsa ızgara boşken bekletir, değilse bitişi bekler. */
+    private void startGridFadeOut(final int generation) {
+        if (grid == null) return;
         if (gridTransition != null) gridTransition.cancel();
-        final ValueAnimator out = ValueAnimator.ofFloat(1f, 0f);
+        gridOutRunning = true;
+        final float startAlpha = Math.max(0f, Math.min(1f, grid.getAlpha()));
+        final ValueAnimator out = ValueAnimator.ofFloat(startAlpha, 0f);
         out.setDuration(100);
         out.setInterpolator(new DecelerateInterpolator());
         out.addUpdateListener(a -> {
@@ -727,8 +775,16 @@ public class GalleryActivity extends Activity {
             @Override
             public void onAnimationEnd(Animator animation) {
                 if (canceled) return;
-                change.run();
-                startGridFadeIn();
+                if (gridTransition == out) gridTransition = null;
+                gridOutRunning = false;
+                if (generation != rebuildGeneration) return;
+                if (pendingData != null) {
+                    GalleryData data = pendingData;
+                    long anchor = pendingAnchorMillis;
+                    pendingData = null;
+                    applyData(data, anchor);
+                    startGridFadeIn();
+                }
             }
         });
         gridTransition = out;
@@ -738,6 +794,8 @@ public class GalleryActivity extends Activity {
     private void startGridFadeIn() {
         if (grid == null) return;
         if (gridTransition != null) gridTransition.cancel();
+        gridOutRunning = false;
+        pendingData = null;
         grid.setAlpha(0f);
         grid.setScaleX(0.985f);
         grid.setScaleY(0.985f);
@@ -835,7 +893,6 @@ public class GalleryActivity extends Activity {
                     image.setAlpha(0f);
                     image.animate().alpha(1f).setDuration(180).start();
                 }
-                if (!grid.isScrolling() && !isViewerOpen()) grid.refreshVisibleThumbs();
             });
         });
         if (task != null) {
@@ -1003,17 +1060,12 @@ public class GalleryActivity extends Activity {
     private void applySystemBarTheme(boolean light) {
         Window window = getWindow();
         View decor = window.getDecorView();
+        // Galeri ve viewer zeminleri koyu; sistem çubukları da koyu kalır ve
+        // açık ikonlar kullanılır (API 23+ LIGHT_* bayrakları eklenmez).
         int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
         if (light) {
-            if (Build.VERSION.SDK_INT >= 23) {
-                window.setStatusBarColor(COLOR_BG);
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            } else {
-                // API 21-22'de koyu ikon bayrağı yok; beyaz zeminde beyaz ikon kaybolmasın.
-                window.setStatusBarColor(COLOR_TEXT);
-            }
-            window.setNavigationBarColor(Build.VERSION.SDK_INT >= 26 ? COLOR_BG : Color.BLACK);
-            if (Build.VERSION.SDK_INT >= 26) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            window.setStatusBarColor(COLOR_BG);
+            window.setNavigationBarColor(COLOR_BG);
         } else {
             window.setStatusBarColor(COLOR_VIEWER_BG);
             window.setNavigationBarColor(COLOR_VIEWER_BG);
@@ -1079,12 +1131,12 @@ public class GalleryActivity extends Activity {
         LinearLayout names = new LinearLayout(this);
         names.setOrientation(LinearLayout.VERTICAL);
 
-        viewerName = text("", 15, Color.WHITE, medium());
+        viewerName = text("", 15, COLOR_TEXT, medium());
         viewerName.setMaxLines(1);
         viewerName.setEllipsize(TextUtils.TruncateAt.END);
         names.addView(viewerName, new LinearLayout.LayoutParams(MP, WC));
 
-        viewerMeta = text("", 12, 0xCCFFFFFF, null);
+        viewerMeta = text("", 12, COLOR_TEXT_SECONDARY, null);
         viewerMeta.setMaxLines(1);
         viewerMeta.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(MP, WC);
@@ -1094,7 +1146,7 @@ public class GalleryActivity extends Activity {
         headerRow.addView(names, new LinearLayout.LayoutParams(0, WC, 1f));
 
         TextView close = text(getString(R.string.gallery_viewer_close), 14,
-                Color.WHITE, medium());
+                COLOR_TEXT, medium());
         close.setGravity(Gravity.CENTER);
         close.setPadding(dp(12), dp(12), dp(12), dp(12));
         close.setClickable(true);
@@ -1112,7 +1164,7 @@ public class GalleryActivity extends Activity {
         viewerFooter.setBackgroundResource(R.drawable.gallery_viewer_bottom_scrim);
         viewerFooter.setPadding(dp(16), dp(20), dp(16), dp(24));
 
-        viewerCounter = text("", 12, 0xCCFFFFFF, null);
+        viewerCounter = text("", 12, COLOR_TEXT_SECONDARY, null);
         viewerCounter.setLetterSpacing(0.06f);
         viewerFooter.addView(viewerCounter, new LinearLayout.LayoutParams(WC, WC));
 
@@ -1355,7 +1407,7 @@ public class GalleryActivity extends Activity {
     @Override
     public void finish() {
         super.finish();
-        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+        overridePendingTransition(android.R.anim.fade_in, R.anim.gallery_exit);
     }
 
     @Override
@@ -1369,11 +1421,16 @@ public class GalleryActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        rebuildGeneration++;
+        pendingData = null;
+        pendingAnchorMillis = 0L;
+        gridOutRunning = false;
         if (gridTransition != null) gridTransition.cancel();
         if (filterAnimator != null) filterAnimator.cancel();
         if (viewerAnimator != null) viewerAnimator.cancel();
         cancelPendingThumbs();
         if (io != null) io.shutdownNow();
+        if (dataIo != null) dataIo.shutdownNow();
         if (viewerIo != null) viewerIo.shutdownNow();
         if (main != null) main.removeCallbacksAndMessages(null);
         if (thumbCache != null) thumbCache.evictAll();
@@ -1435,6 +1492,27 @@ public class GalleryActivity extends Activity {
 
         static GridEntry row(int groupIndex, List<Photo> photos) {
             return new GridEntry(ITEM_ROW, groupIndex, null, photos);
+        }
+    }
+
+    /** Arka plan kurulumundan ana iş parçacığına tek seferde taşınan anlık görüntü. */
+    private static final class GalleryData {
+        final List<Photo> visiblePhotos;
+        final List<Group> groups;
+        final List<GridEntry> entries;
+        final Map<Long, Integer> visibleIndex;
+        final List<Integer> groupEntryStarts;
+        final int anchorGroup;
+
+        GalleryData(List<Photo> visiblePhotos, List<Group> groups, List<GridEntry> entries,
+                    Map<Long, Integer> visibleIndex, List<Integer> groupEntryStarts,
+                    int anchorGroup) {
+            this.visiblePhotos = visiblePhotos;
+            this.groups = groups;
+            this.entries = entries;
+            this.visibleIndex = visibleIndex;
+            this.groupEntryStarts = groupEntryStarts;
+            this.anchorGroup = anchorGroup;
         }
     }
 
@@ -2130,11 +2208,11 @@ public class GalleryActivity extends Activity {
                 tile.addView(image, new FrameLayout.LayoutParams(MP, MP));
 
                 TextView stamp = new TextView(context);
-                stamp.setTextColor(Color.WHITE);
+                stamp.setTextColor(COLOR_TEXT);
                 stamp.setTextSize(10f);
                 stamp.setMaxLines(1);
                 stamp.setEllipsize(TextUtils.TruncateAt.END);
-                stamp.setShadowLayer(Math.max(1f, 2f * density), 0f, density, 0x99000000);
+                stamp.setShadowLayer(Math.max(1f, 2f * density), 0f, density, 0xCC15110E);
                 stamp.setPadding(Math.round(5f * density), Math.round(2f * density),
                         Math.round(5f * density), Math.round(2f * density));
                 tile.addView(stamp, new FrameLayout.LayoutParams(WC, WC,
@@ -2225,9 +2303,9 @@ public class GalleryActivity extends Activity {
             density = context.getResources().getDisplayMetrics().density;
             padTop = Math.round(12f * density);
             padBottom = Math.round(12f * density);
-            amber = context.getResources().getColor(R.color.lofi_amber);
-            muted = 0xFF5F6368;
-            outline = 0xFFDADCE0;
+            amber = COLOR_ACCENT;
+            muted = COLOR_RAIL_MUTED;
+            outline = COLOR_RAIL_OUTLINE;
             textPaint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 9f,
                     context.getResources().getDisplayMetrics()));
             textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
