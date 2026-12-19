@@ -10,6 +10,7 @@ Yeni bir kayıt: en üste eklenir, commit mesajı `[skip ci]` içeriyorsa dökü
 
 | Tarih | Commit | Değişiklik (kısa) | Döküman |
 |---|---|---|---|
+| 2026-12-19 | `ce794d4` | ON flaş precapture akışı + TORCH çekim süresi | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-19 | `0e7eee6` | Ön kamera çökmesi ve flaş AE/precapture düzeltmesi | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-18 | `f00e56e` | Vizör YUV/geometri düzeltmesi + sabit debug imzası | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
 | 2026-12-18 | `7db58fa` | Galeri UX/koyu tema, Camera2-only, film değişimi vizör düzeltmesi | ⚠️ → bu turda `docs/*` + `VERSION_HISTORY.md` güncellendi |
