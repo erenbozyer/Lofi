@@ -957,9 +957,28 @@ public class MainActivity extends Activity {
     // Flaş
     // ------------------------------------------------------------------
 
+    /**
+     * Flaş modu bu lens için kullanılabilir mi? OFF her zaman kullanılabilir;
+     * destek listesi null ise (kamera kapalı/bilinmiyor) kısıt uygulanmaz.
+     */
+    private static boolean isFlashModeSupported(
+            List<CameraController.FlashMode> supported, String mode) {
+        if (SettingsStore.FLASH_OFF.equals(mode)) return true;
+        if (supported == null) return true;
+        return supported.contains(CameraController.FlashMode.fromSetting(mode));
+    }
+
     /** Seçimi kaydeder ve açık kameraya uygular; HAL reddederse durum satırı bilgilendirir. */
     private void selectFlashMode(String mode) {
         if (busy || countdownActive) return;
+        if (controller.isOpen()
+                && !isFlashModeSupported(controller.getSupportedFlashModes(), mode)) {
+            // Desteklenmeyen mod (ör. flaşsız ön kamerada AUTO/ON/TORCH)
+            // seçili kalmaz; kaydedilmez ve HAL'e gönderilmez.
+            setStatus(getString(R.string.camera_flash_failed));
+            fillCameraMenu();
+            return;
+        }
         flashMode = mode;
         settings.setFlashMode(mode);
         boolean applied = controller.setFlash(CameraController.FlashMode.fromSetting(mode));
@@ -986,10 +1005,19 @@ public class MainActivity extends Activity {
         if (controller == null) return;
         if (id == cameraId && controller.isOpen()) return;
         if (busy || countdownActive) return;
+        int previousCameraId = cameraId;
+        float previousZoom = zoomRatio;
         cameraId = id;
         zoomRatio = 1f;
         boolean opened = controller.selectLens(id);
-        if (opened) postOpenSync();
+        if (opened) {
+            postOpenSync();
+        } else {
+            // Açılış başarısızsa aktif/kalıcı lens seçimi ve zoom eski haline
+            // döner; hata durumu dinleyici tarafından zaten yazılmıştır.
+            cameraId = previousCameraId;
+            zoomRatio = previousZoom;
+        }
         updateZoomUi();
     }
 
@@ -1289,13 +1317,15 @@ public class MainActivity extends Activity {
                 SettingsStore.FLASH_OFF, SettingsStore.FLASH_TORCH };
         int[] labels = { R.string.camera_flash_auto, R.string.camera_option_on,
                 R.string.camera_option_off, R.string.camera_flash_torch };
+        // Seçili mod bu lens tarafından desteklenmiyorsa (ör. flaşsız ön
+        // kamerada AUTO) etkin seçim OFF olarak gösterilir.
+        String effectiveFlash = isFlashModeSupported(supported, flashMode)
+                ? flashMode : SettingsStore.FLASH_OFF;
         List<TextView> chips = new ArrayList<>();
         for (int i = 0; i < modes.length; i++) {
             final String mode = modes[i];
-            boolean available = supported == null
-                    || SettingsStore.FLASH_OFF.equals(mode)
-                    || supported.contains(CameraController.FlashMode.fromSetting(mode));
-            chips.add(menuChip(getString(labels[i]), mode.equals(flashMode),
+            boolean available = isFlashModeSupported(supported, mode);
+            chips.add(menuChip(getString(labels[i]), mode.equals(effectiveFlash),
                     available && !busy && !countdownActive, () -> selectFlashMode(mode)));
         }
         return chipRow(chips);

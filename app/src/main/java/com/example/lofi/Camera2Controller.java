@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -100,7 +101,16 @@ final class Camera2Controller implements CameraController {
     private static final String TAG = "LofiCam2";
     private static final long OPEN_TIMEOUT_MS = 3000L;
     private static final long SESSION_TIMEOUT_MS = 2000L;
-    private static final long CAPTURE_WATCHDOG_MS = 6000L;
+    /**
+     * Çekim watchdog'u: precapture beklemesi + still capture + JPEG teslimi
+     * için üst sınır. HAL yanıt vermezse UI kilitli kalmasın diye kısaltıldı.
+     */
+    private static final long CAPTURE_WATCHDOG_MS = 4000L;
+    /**
+     * AUTO flaş precapture dizisi için üst sınır. AE_STATE_CONVERGED /
+     * FLASH_REQUIRED beklenirken HAL takılırsa still capture yine gönderilir.
+     */
+    private static final long PRECAPTURE_TIMEOUT_MS = 700L;
     /** Burst hedefi: bu süre aşılırsa gelen karelerle (veya tek kareyle) bitirilir. */
     private static final long BURST_TARGET_MS = 2000L;
     /** Burst birleştirmede bant yüksekliği. */
@@ -197,6 +207,19 @@ final class Camera2Controller implements CameraController {
     private volatile Runnable captureWatchdog;
     private volatile Runnable burstDeadline;
 
+    /**
+     * AUTO flaş ön çekim (precapture) durumu. Yalnızca tek bir çekim için
+     * etkindir; görev/oturum değişince veya hata/iptal yolunda iptal edilir.
+     */
+    private final Object precaptureLock = new Object();
+    private boolean precaptureActive;
+    /** Her precapture denemesine özgü sıra; bayat callback/timeout'u ayırt eder. */
+    private int precaptureSequence;
+    private int precaptureToken = -1;
+    private int precaptureResultCount;
+    private boolean precaptureSawPrecapture;
+    private volatile Runnable precaptureTimeoutRunnable;
+
     // Burst durumu (Aşama 3a). Kareler sıkıştırılmış JPEG baytı olarak
     // tutulur; tam Bitmap yalnızca birleştirme sırasında bant bant açılır.
     private final Object burstLock = new Object();
@@ -283,6 +306,7 @@ final class Camera2Controller implements CameraController {
         captureInFlight = false;
         torchOn = false;
         pendingListener = null;
+        cancelAutoPrecapture();
         removeWatchdog();
         clearBurstState();
         closeSessionAndReaders();
@@ -415,7 +439,7 @@ final class Camera2Controller implements CameraController {
             device = dev;
             currentCameraIdString = targetId;
             currentCharacteristics = chars;
-            currentLensId = ids.indexOf(targetId);
+            currentLensId = LensMapping.indexOfId(ids, targetId);
             cameraSession++;
             zoomRatio = 1f;
 
@@ -550,10 +574,10 @@ final class Camera2Controller implements CameraController {
 
     private int facingOf(CameraManager manager, String cameraId) {
         try {
+            if (manager == null || cameraId == null) return LensInfo.FACING_BACK;
             Integer facing = manager.getCameraCharacteristics(cameraId)
                     .get(CameraCharacteristics.LENS_FACING);
-            if (facing != null
-                    && facing == CameraCharacteristics.LENS_FACING_FRONT) {
+            if (LensMapping.isFrontFacing(facing)) {
                 return LensInfo.FACING_FRONT;
             }
         } catch (Exception e) {
@@ -565,15 +589,16 @@ final class Camera2Controller implements CameraController {
 
     private String resolveLensId(CameraManager manager, int requestedIndex,
                                  List<String> ids) {
-        if (ids.isEmpty()) return null;
-        if (requestedIndex >= 0 && requestedIndex < ids.size()) {
-            return ids.get(requestedIndex);
+        if (ids == null || ids.isEmpty()) return null;
+        boolean[] frontFlags = new boolean[ids.size()];
+        for (int i = 0; i < ids.size(); i++) {
+            frontFlags[i] = facingOf(manager, ids.get(i)) == LensInfo.FACING_FRONT;
         }
-        // -1 (veya aralık dışı): ilk arka kamera, yoksa ilk kamera.
-        for (String id : ids) {
-            if (facingOf(manager, id) == LensInfo.FACING_BACK) return id;
-        }
-        return ids.get(0);
+        // Geçerli istek doğrudan; -1 (veya aralık dışı) ilk arka kamera,
+        // o da yoksa ilk kamera. Saf kural LensMapping'de doğrulanabilir.
+        int resolvedIndex = LensMapping.resolveIndex(requestedIndex, frontFlags);
+        if (resolvedIndex < 0 || resolvedIndex >= ids.size()) return null;
+        return ids.get(resolvedIndex);
     }
 
     @Override
@@ -1011,6 +1036,9 @@ final class Camera2Controller implements CameraController {
 
     @Override
     public void stopPreview() {
+        // Bekleyen AUTO ön çekimi varsa sessizce iptal et; aksi halde
+        // timeout/still geçişi durdurulmuş vizörü yeniden başlatmaya çalışır.
+        cancelAutoPrecapture();
         synchronized (sessionLock) {
             previewRunning = false;
             torchOn = false;
@@ -1068,8 +1096,8 @@ final class Camera2Controller implements CameraController {
                 return false;
             }
             // Legacy restoreTorchIfSelected ile aynı: vizör başlarken TORCH
-            // seçiliyse (ve destekleniyorsa) geri açılır.
-            torchOn = flashMode == FlashMode.TORCH && isTorchSupported();
+            // seçiliyse (ve bu lens için destekleniyorsa) geri açılır.
+            torchOn = resolveEffectiveFlashMode(flashMode) == FlashMode.TORCH;
             try {
                 CaptureRequest request = buildPreviewRequest(dev);
                 currentSession.setRepeatingRequest(request, null, bgHandler);
@@ -1144,6 +1172,31 @@ final class Camera2Controller implements CameraController {
         return builder.build();
     }
 
+    /**
+     * AUTO flaş ön çekim dizisi için önizleme hedefli istek: AE
+     * {@code ON_AUTO_FLASH} + kapalı flaş. Tetikleyici isteği START,
+     * izleyen tekrarlı önizleme isteği IDLE taşır; böylece precapture
+     * dizisi kareler boyunca aynı AE modunda sürer.
+     */
+    private CaptureRequest buildAutoFlashPreviewRequest(CameraDevice dev,
+                                                        int precaptureTrigger)
+            throws CameraAccessException {
+        Surface previewSurface = previewSurface();
+        if (previewSurface == null) {
+            throw new CameraAccessException(CameraAccessException.CAMERA_ERROR,
+                    "Vizör yüzeyi yok");
+        }
+        CaptureRequest.Builder builder = dev.createCaptureRequest(
+                CameraDevice.TEMPLATE_PREVIEW);
+        builder.addTarget(previewSurface);
+        applyBaseRequestSettings(builder);
+        builder.set(CaptureRequest.CONTROL_AE_MODE,
+                CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+        builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+        builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, precaptureTrigger);
+        return builder.build();
+    }
+
     private CaptureRequest buildStillRequest(CameraDevice dev, ImageReader targetReader,
                                              FlashMode effectiveFlashMode)
             throws CameraAccessException {
@@ -1179,52 +1232,90 @@ final class Camera2Controller implements CameraController {
         return builder.build();
     }
 
-    private void applyCommonRequestSettings(CaptureRequest.Builder builder, boolean still,
-                                            FlashMode effectiveFlashMode) {
+    /** Ortak kontrol/AF/kırpma ayarları (AE/flaş ayarları çağıranın sorumluluğunda). */
+    private void applyBaseRequestSettings(CaptureRequest.Builder builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
         if (afModeToUse >= 0) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, afModeToUse);
         }
-        FlashMode mode = effectiveFlashMode != null ? effectiveFlashMode : flashMode;
+        Rect crop = computeCropRegion();
+        if (crop != null) {
+            builder.set(CaptureRequest.SCALER_CROP_REGION, crop);
+        }
+    }
+
+    /**
+     * Önizleme/still isteklerine AE ve flaş ayarlarını lens yeteneklerine göre
+     * güvenli biçimde yazar. Desteklenmeyen modlar (ör. flaşsız ön kamerada
+     * AUTO/ON/TORCH) asla HAL'e gönderilmez; OFF'a indirgenir.
+     *
+     * <p>AUTO'da precapture START tetikleyicisi burada yer almaz: ön çekim
+     * dizisi önizleme hedefli ayrı istekle yürütülür (bkz.
+     * {@link #startAutoPrecapture}). Still isteği yalnızca AUTO_FLASH modunu
+     * taşır; flaş, pozlama karesiyle birlikte çakar.</p>
+     */
+    private void applyCommonRequestSettings(CaptureRequest.Builder builder, boolean still,
+                                            FlashMode effectiveFlashMode) {
+        applyBaseRequestSettings(builder);
+        FlashMode requested = effectiveFlashMode != null ? effectiveFlashMode : flashMode;
+        FlashMode mode = resolveEffectiveFlashMode(requested);
+        builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
         if (!still) {
-            if (mode == FlashMode.TORCH && torchOn && isTorchSupported()) {
+            if (mode == FlashMode.TORCH && torchOn) {
                 // El feneri: önizlemede sürekli yanar; AE precapture yok.
+                // resolveEffectiveFlashMode TORCH için AE_ON varlığını şart koşar.
                 builder.set(CaptureRequest.CONTROL_AE_MODE,
                         CaptureRequest.CONTROL_AE_MODE_ON);
                 builder.set(CaptureRequest.FLASH_MODE,
                         CaptureRequest.FLASH_MODE_TORCH);
             } else {
                 // Diğer modlarda önizlemede flaş yakılmaz.
-                builder.set(CaptureRequest.CONTROL_AE_MODE,
-                        CaptureRequest.CONTROL_AE_MODE_ON);
+                builder.set(CaptureRequest.CONTROL_AE_MODE, preferredAeMode());
                 builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
             }
-        } else if (mode == FlashMode.AUTO) {
-            builder.set(CaptureRequest.CONTROL_AE_MODE,
-                    CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
-            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
-            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
-                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
-        } else if (mode == FlashMode.ON) {
-            builder.set(CaptureRequest.CONTROL_AE_MODE,
-                    CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
-            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE);
-            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
-                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
-        } else if (mode == FlashMode.TORCH && isTorchSupported()) {
-            // Still capture'da TORCH kalır; precapture tetiklemesi yapılmaz.
-            builder.set(CaptureRequest.CONTROL_AE_MODE,
-                    CaptureRequest.CONTROL_AE_MODE_ON);
-            builder.set(CaptureRequest.FLASH_MODE,
-                    CaptureRequest.FLASH_MODE_TORCH);
-        } else {
-            // OFF veya desteklenmeyen TORCH kapalı flaşla çekilir.
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
-            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+            return;
         }
-        Rect crop = computeCropRegion();
-        if (crop != null) {
-            builder.set(CaptureRequest.SCALER_CROP_REGION, crop);
+        switch (mode) {
+            case AUTO:
+                if (supportsAutoFlash()) {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE,
+                            CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+                } else {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, preferredAeMode());
+                }
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                break;
+            case ON:
+                if (supportsAlwaysFlash()) {
+                    // AE_ON_ALWAYS_FLASH + FLASH_MODE_OFF: flaş kareyle çakar.
+                    builder.set(CaptureRequest.CONTROL_AE_MODE,
+                            CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                } else if (supportsSingleFlash()) {
+                    // Yedek yol: AE_ON + FLASH_MODE_SINGLE tek kare flaşı.
+                    builder.set(CaptureRequest.CONTROL_AE_MODE,
+                            CaptureRequest.CONTROL_AE_MODE_ON);
+                    builder.set(CaptureRequest.FLASH_MODE,
+                            CaptureRequest.FLASH_MODE_SINGLE);
+                } else {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, preferredAeMode());
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                }
+                break;
+            case TORCH:
+                // Still capture'da TORCH kalır; precapture tetiklemesi yapılmaz.
+                builder.set(CaptureRequest.CONTROL_AE_MODE,
+                        CaptureRequest.CONTROL_AE_MODE_ON);
+                builder.set(CaptureRequest.FLASH_MODE,
+                        CaptureRequest.FLASH_MODE_TORCH);
+                break;
+            case OFF:
+            default:
+                // OFF, desteklenmeyen mod veya flaşsız lens: kapalı flaş.
+                builder.set(CaptureRequest.CONTROL_AE_MODE, preferredAeMode());
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                break;
         }
     }
 
@@ -1256,9 +1347,10 @@ final class Camera2Controller implements CameraController {
         if (captureInFlight) return false;
 
         final int shotToken = cameraSession;
-        // Flaş modu çekim anında sabitlenir; still isteği bu anlık görüntüyü kullanır.
-        final FlashMode shotFlashMode = flashMode;
-        final boolean torchShot = shotFlashMode == FlashMode.TORCH && isTorchSupported();
+        // Flaş modu çekim anında lens yeteneklerine göre çözülür ve sabitlenir;
+        // flaşsız ön kamerada AUTO/ON/TORCH güvenli OFF'a iner.
+        final FlashMode shotFlashMode = resolveEffectiveFlashMode(flashMode);
+        final boolean torchShot = shotFlashMode == FlashMode.TORCH;
         // Burst (Aşama 3a): ayar 1 ise mevcut tek kare yolu aynen korunur.
         // Ayar çekim anında okunur; donanım FULL değilse güvenli aralığa iner.
         int burstRequested = SettingsStore.DEFAULT_BURST_FRAMES;
@@ -1299,26 +1391,68 @@ final class Camera2Controller implements CameraController {
         postCaptureWatchdog(shotToken);
         if (burstWanted > 1) postBurstDeadline(shotToken);
 
+        // AUTO: standart Camera2 precapture dizisi önce önizleme üzerinde
+        // yürütülür; AE hazır olunca/timeout'ta still isteği gönderilir.
+        // ON (tek kare flaş), OFF ve TORCH doğrudan still yolunu kullanır.
+        if (shotFlashMode == FlashMode.AUTO
+                && startAutoPrecapture(shotToken, dev, currentSession,
+                currentJpegReader)) {
+            return true;
+        }
+        boolean started = issueStillCaptureSequence(shotToken, shotFlashMode,
+                rawShot, torchShot);
+        if (!started) {
+            clearPendingCapture(shotToken);
+            abandonRawPendingForToken(shotToken);
+            turnOffTorchForToken(shotToken);
+        }
+        return started;
+    }
+
+    /**
+     * Still capture dizisini (en fazla iki deneme: RAW'lı ilk deneme, gerekirse
+     * JPEG-only retry) başlatır. Tekrarlı önizlemeyi durdurur, still isteğini
+     * gönderir. Başarısızlıkta bekleyen durumu temizlemek çağıranın işidir;
+     * böylece doğrudan çağrıda {@code capture()} false dönebilir, async
+     * precapture sonrası çağrıda {@link #failCapture(int)} bildirebilir.
+     */
+    private boolean issueStillCaptureSequence(final int token,
+                                              final FlashMode shotFlashMode,
+                                              final boolean rawShot,
+                                              final boolean torchShot) {
         for (int attempt = 0; attempt < 2; attempt++) {
-            if (cameraSession != shotToken || device != dev
-                    || session != currentSession || jpegReader != currentJpegReader) {
-                clearPendingCapture(shotToken);
-                abandonRawPendingForToken(shotToken);
-                turnOffTorchForToken(shotToken);
+            if (token != cameraSession || !captureInFlight
+                    || token != pendingCaptureToken) {
                 return false;
             }
             try {
                 if (!previewRunning) startPreviewInternal();
+                CameraDevice dev = device;
+                CameraCaptureSession currentSession = session;
+                ImageReader currentJpegReader = jpegReader;
+                if (token != cameraSession || dev == null
+                        || currentSession == null || currentJpegReader == null) {
+                    return false;
+                }
+                boolean sessionMatched;
                 synchronized (sessionLock) {
-                    if (repeatingActive && session == currentSession) {
-                        try { currentSession.stopRepeating(); }
-                        catch (Exception ignored) { }
-                        repeatingActive = false;
+                    sessionMatched = session == currentSession;
+                    if (sessionMatched) {
+                        if (repeatingActive) {
+                            try { currentSession.stopRepeating(); }
+                            catch (Exception ignored) { }
+                            repeatingActive = false;
+                        }
+                        previewRunning = false;
+                        // Tekrarlı istek durdu; TORCH bu arada fiziksel olarak söner.
+                        // Still isteği aşağıda TORCH'u yeniden uygular.
+                        torchOn = false;
                     }
-                    previewRunning = false;
-                    // Tekrarlı istek durdu; TORCH bu arada fiziksel olarak söner.
-                    // Still isteği aşağıda TORCH'u yeniden uygular.
-                    torchOn = false;
+                }
+                if (!sessionMatched) {
+                    // Oturum bu arada yenilendi; deneme başarısız sayılıp
+                    // güncel oturumla yeniden denenir.
+                    throw new IllegalStateException("Oturum çekim sırasında değişti");
                 }
                 // RAW yalnızca ilk denemede; senkron başarısızlıkta mevcut
                 // tek retry JPEG-only gider (RAW JPEG'i engelleyemez).
@@ -1328,7 +1462,7 @@ final class Camera2Controller implements CameraController {
                 CaptureRequest request = buildStillRequest(dev, currentJpegReader,
                         shotFlashMode, attemptRaw);
                 int sequence = currentSession.capture(request,
-                        captureCallbackFor(shotToken), bgHandler);
+                        captureCallbackFor(token), bgHandler);
                 if (sequence >= 0) {
                     torchOn = torchShot;
                     return true;
@@ -1337,17 +1471,308 @@ final class Camera2Controller implements CameraController {
             } catch (Exception e) {
                 Log.w(TAG, "Çekim başlatılamadı (deneme " + (attempt + 1) + ")", e);
             }
+            if (token != cameraSession || !captureInFlight
+                    || token != pendingCaptureToken) {
+                return false;
+            }
             if (attempt == 0) {
                 // İlk deneme başlatılamadı: RAW bekleyenini güvenli kapat,
                 // Legacy gibi önizlemeyi yeniden kurup JPEG-only bir kez daha dene.
-                abandonRawPendingForToken(shotToken);
+                abandonRawPendingForToken(token);
                 startPreviewInternal();
             }
         }
-        clearPendingCapture(shotToken);
-        abandonRawPendingForToken(shotToken);
-        turnOffTorchForToken(shotToken);
+        abandonRawPendingForToken(token);
+        turnOffTorchForToken(token);
         return false;
+    }
+
+    // ------------------------------------------------------------------
+    // AUTO flaş precapture dizisi (standart Camera2 akışı)
+    // ------------------------------------------------------------------
+
+    /**
+     * AUTO flaş için precapture dizisini başlatır: önizleme hedefli tek bir
+     * istekle {@code AE_PRECAPTURE_TRIGGER_START} gönderilir, tekrarlı önizleme
+     * isteği AE durumunu izleyen callback ile IDLE tetikleyiciye döner.
+     * Sonuçlar bgHandler'da işlenir; hazır olunca veya timeout'ta still
+     * capture'a geçilir.
+     *
+     * @return dizi başlatıldıysa true; false ise çağıran doğrudan still dener
+     */
+    private boolean startAutoPrecapture(final int token, final CameraDevice dev,
+                                        final CameraCaptureSession currentSession,
+                                        final ImageReader currentJpegReader) {
+        if (token != cameraSession || device != dev || session != currentSession
+                || jpegReader != currentJpegReader) {
+            return false;
+        }
+        Handler handler = bgHandler;
+        if (handler == null) return false;
+        if (!previewRunning) {
+            if (!startPreviewInternal()) return false;
+        }
+        if (token != cameraSession || device != dev || session != currentSession
+                || jpegReader != currentJpegReader) {
+            return false;
+        }
+        final int sequence;
+        synchronized (precaptureLock) {
+            precaptureSequence++;
+            sequence = precaptureSequence;
+            precaptureActive = true;
+            precaptureToken = token;
+            precaptureResultCount = 0;
+            precaptureSawPrecapture = false;
+        }
+        final CameraCaptureSession.CaptureCallback callback =
+                precaptureCallbackFor(token, sequence);
+        CaptureRequest normalPreview;
+        CaptureRequest precapturePreview;
+        CaptureRequest triggerRequest;
+        try {
+            normalPreview = buildPreviewRequest(dev);
+            precapturePreview = buildAutoFlashPreviewRequest(dev,
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+            triggerRequest = buildAutoFlashPreviewRequest(dev,
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
+        } catch (Exception e) {
+            cancelAutoPrecapture();
+            Log.w(TAG, "AUTO flaş precapture isteği kurulamadı", e);
+            return false;
+        }
+        try {
+            synchronized (sessionLock) {
+                if (token != cameraSession || device != dev
+                        || session != currentSession) {
+                    cancelAutoPrecapture();
+                    return false;
+                }
+                // Tek isteklik START tetikleyicisi; tekrarlı önizleme isteği
+                // AUTO_FLASH + IDLE ile diziyi sürdürür ve sonuçları izler.
+                int triggerSequence = currentSession.capture(
+                        triggerRequest, callback, handler);
+                if (triggerSequence < 0) {
+                    cancelAutoPrecapture();
+                    return false;
+                }
+                currentSession.setRepeatingRequest(
+                        precapturePreview, callback, handler);
+                repeatingActive = true;
+                previewRunning = true;
+            }
+        } catch (Exception e) {
+            cancelAutoPrecapture();
+            Log.w(TAG, "AUTO flaş precapture başlatılamadı", e);
+            boolean restored = false;
+            // Önizlemeyi callback'siz normal istekle geri kurmayı dene.
+            try {
+                synchronized (sessionLock) {
+                    if (token == cameraSession && session == currentSession) {
+                        currentSession.setRepeatingRequest(normalPreview, null, handler);
+                        repeatingActive = true;
+                        previewRunning = true;
+                        restored = true;
+                    }
+                }
+            } catch (Exception ignored) { }
+            if (!restored) {
+                repeatingActive = false;
+                previewRunning = false;
+            }
+            return false;
+        }
+        postPrecaptureTimeout(token, sequence);
+        return true;
+    }
+
+    private void postPrecaptureTimeout(final int token, final int sequence) {
+        Runnable timeout = () -> completePrecapture(token, sequence);
+        boolean active;
+        synchronized (precaptureLock) {
+            active = precaptureActive && precaptureToken == token
+                    && precaptureSequence == sequence;
+            if (active) precaptureTimeoutRunnable = timeout;
+        }
+        Handler handler = bgHandler;
+        if (active && handler != null) {
+            handler.postDelayed(timeout, PRECAPTURE_TIMEOUT_MS);
+        }
+    }
+
+    private void removePrecaptureTimeout(Runnable timeout) {
+        Handler handler = bgHandler;
+        if (timeout != null && handler != null) {
+            handler.removeCallbacks(timeout);
+        }
+    }
+
+    private CameraCaptureSession.CaptureCallback precaptureCallbackFor(
+            final int token, final int sequence) {
+        return new CameraCaptureSession.CaptureCallback() {
+            @Override
+            public void onCaptureCompleted(
+                    CameraCaptureSession captureSession,
+                    CaptureRequest captureRequest,
+                    TotalCaptureResult result) {
+                onPrecaptureResult(token, sequence, result);
+            }
+
+            @Override
+            public void onCaptureFailed(
+                    CameraCaptureSession captureSession,
+                    CaptureRequest captureRequest,
+                    CaptureFailure failure) {
+                Log.w(TAG, "AUTO flaş precapture isteği başarısız: "
+                        + (failure != null ? failure.getReason() : -1));
+                failAutoPrecapture(token, sequence);
+            }
+
+            @Override
+            public void onCaptureSequenceAborted(
+                    CameraCaptureSession captureSession, int seq) {
+                failAutoPrecapture(token, sequence);
+            }
+        };
+    }
+
+    /**
+     * Önizleme sonuçlarından AE durumunu izler. HAL PRECAPTURE durumunu
+     * bildiriyorsa PRECAPTURE görüldükten sonra CONVERGED / FLASH_REQUIRED /
+     * LOCKED beklenir; hiç bildirmiyorsa (null) veya flaş gerekmiyorsa iki
+     * sonuçtan sonra beklemeden devam edilir. Üst sınır timeout'tur.
+     */
+    private void onPrecaptureResult(int token, int sequence, CaptureResult result) {
+        Integer aeState = null;
+        if (result != null) {
+            try {
+                aeState = result.get(CaptureResult.CONTROL_AE_STATE);
+            } catch (Exception e) {
+                aeState = null;
+            }
+        }
+        boolean complete = false;
+        synchronized (precaptureLock) {
+            if (!precaptureActive || precaptureToken != token
+                    || precaptureSequence != sequence) {
+                return;
+            }
+            precaptureResultCount++;
+            if (aeState != null
+                    && aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+                precaptureSawPrecapture = true;
+                return;
+            }
+            boolean readyState = aeState != null
+                    && (aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                    || aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                    || aeState == CaptureResult.CONTROL_AE_STATE_LOCKED);
+            if (precaptureSawPrecapture) {
+                complete = readyState
+                        || (aeState == null && precaptureResultCount >= 2);
+            } else if (precaptureResultCount >= 2) {
+                complete = readyState || aeState == null;
+            }
+        }
+        if (complete) completePrecapture(token, sequence);
+    }
+
+    /** Etkin precapture dizisini tamamlar: timeout'u kaldırır, still'e geçer. */
+    private void completePrecapture(final int token, final int sequence) {
+        Runnable timeout;
+        synchronized (precaptureLock) {
+            if (!precaptureActive || precaptureToken != token
+                    || precaptureSequence != sequence) {
+                return;
+            }
+            precaptureActive = false;
+            precaptureToken = -1;
+            timeout = precaptureTimeoutRunnable;
+            precaptureTimeoutRunnable = null;
+        }
+        removePrecaptureTimeout(timeout);
+        issueStillAfterPrecapture(token);
+    }
+
+    /** Etkin AUTO ön çekimini hata olarak kapatır ve çekimi başarısız bildirir. */
+    private void failAutoPrecapture(final int token, final int sequence) {
+        Runnable timeout;
+        synchronized (precaptureLock) {
+            if (!precaptureActive || precaptureToken != token
+                    || precaptureSequence != sequence) {
+                return;
+            }
+            precaptureActive = false;
+            precaptureToken = -1;
+            timeout = precaptureTimeoutRunnable;
+            precaptureTimeoutRunnable = null;
+        }
+        removePrecaptureTimeout(timeout);
+        failCapture(token);
+    }
+
+    /** Etkin AUTO ön çekimini sessizce iptal eder (kapanış/hata/temizlik). */
+    private void cancelAutoPrecapture() {
+        Runnable timeout;
+        synchronized (precaptureLock) {
+            precaptureActive = false;
+            precaptureToken = -1;
+            timeout = precaptureTimeoutRunnable;
+            precaptureTimeoutRunnable = null;
+        }
+        removePrecaptureTimeout(timeout);
+    }
+
+    /**
+     * PrecAPI tamamlandıktan/timeout'tan sonra tetikleyiciyi IDLE'a çevirir,
+     * tekrarlı önizlemeyi durdurup still capture dizisini başlatır.
+     */
+    private void issueStillAfterPrecapture(final int token) {
+        if (token != cameraSession || !captureInFlight
+                || token != pendingCaptureToken) {
+            return;
+        }
+        CameraDevice dev = device;
+        CameraCaptureSession currentSession = session;
+        ImageReader currentJpegReader = jpegReader;
+        if (dev == null || currentSession == null || currentJpegReader == null) {
+            failCapture(token);
+            return;
+        }
+        // Tetikleyiciyi IDLE'a çeviren normal önizleme isteği; callback'siz
+        // tekrarlı istek eski precapture callback'ini devre dışı bırakır.
+        try {
+            if (previewSurface() != null) {
+                CaptureRequest idlePreview = buildPreviewRequest(dev);
+                synchronized (sessionLock) {
+                    if (token == cameraSession && session == currentSession) {
+                        currentSession.setRepeatingRequest(idlePreview, null, bgHandler);
+                        repeatingActive = true;
+                        previewRunning = true;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Flaş precapture tetikleyicisi sıfırlanamadı", e);
+        }
+        if (token != cameraSession || !captureInFlight
+                || token != pendingCaptureToken) {
+            return;
+        }
+        FlashMode shotFlashMode;
+        boolean torchShot;
+        synchronized (burstLock) {
+            shotFlashMode = burstFlashMode;
+            torchShot = burstTorchShot;
+        }
+        boolean rawShot = rawAttemptForPendingShot;
+        boolean started = issueStillCaptureSequence(token, shotFlashMode,
+                rawShot, torchShot);
+        if (!started) {
+            // issueStillCaptureSequence RAW'ı ve TORCH'u temizledi; kalan
+            // durumu failCapture kapatır ve dinleyiciye haber verir.
+            failCapture(token);
+        }
     }
 
     private ImageReader.OnImageAvailableListener jpegListenerFor(
@@ -1600,6 +2025,7 @@ final class Camera2Controller implements CameraController {
 
     private void failCapture(int token) {
         if (!captureInFlight || pendingCaptureToken != token) return;
+        cancelAutoPrecapture();
         boolean finishing;
         boolean hasFrames;
         synchronized (burstLock) {
@@ -1658,6 +2084,12 @@ final class Camera2Controller implements CameraController {
             shotFlashMode = burstFlashMode;
             torchShot = burstTorchShot;
         }
+        // AUTO flaşta JPEG-only retry da precapture dizisinden geçer; aksi
+        // halde flaş kareyle çakmayabilirdi.
+        if (shotFlashMode == FlashMode.AUTO
+                && startAutoPrecapture(token, dev, currentSession, currentJpegReader)) {
+            return true;
+        }
         try {
             CaptureRequest request = buildStillRequest(dev, currentJpegReader,
                     shotFlashMode, false);
@@ -1693,6 +2125,13 @@ final class Camera2Controller implements CameraController {
                     CaptureFailure failure) {
                 Log.w(TAG, "Çekim isteği başarısız: "
                         + (failure != null ? failure.getReason() : -1));
+                failCapture(callbackToken);
+            }
+
+            @Override
+            public void onCaptureSequenceAborted(
+                    CameraCaptureSession captureSession, int sequence) {
+                Log.w(TAG, "Çekim dizisi iptal edildi: " + sequence);
                 failCapture(callbackToken);
             }
         };
@@ -2001,30 +2440,101 @@ final class Camera2Controller implements CameraController {
     }
 
     /**
-     * TORCH destekleniyor mu? Flaş ünitesi var ve AE {@code ON} modu
-     * listeleniyorsa (veya AE listesi okunamıyorsa mevcut AUTO/ON
-     * iyimserliğiyle) true. Karakteristikler yoksa/okunamazsa false.
+     * Flaş yetenekleri: tüm kararlar cihazın gerçek özelliklerine dayanır.
+     * Flaşsız (ör. çoğu ön) kamerada AUTO/ON/TORCH asla HAL'e yazılmaz.
      */
-    private boolean isTorchSupported() {
+    private boolean hasFlashUnit() {
         CameraCharacteristics chars = currentCharacteristics;
         if (chars == null) return false;
         try {
             Boolean available = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
-            if (available == null || !available) return false;
-            int[] aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES);
-            if (aeModes == null) return true;
-            for (int aeMode : aeModes) {
-                if (aeMode == CaptureRequest.CONTROL_AE_MODE_ON) return true;
-            }
-            return false;
+            return available != null && available;
         } catch (Exception e) {
-            Log.w(TAG, "TORCH yeteneği okunamadı", e);
+            Log.w(TAG, "Flaş donanımı okunamadı", e);
             return false;
+        }
+    }
+
+    private int[] aeAvailableModes() {
+        CameraCharacteristics chars = currentCharacteristics;
+        if (chars == null) return null;
+        try {
+            return chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES);
+        } catch (Exception e) {
+            Log.w(TAG, "AE modları okunamadı", e);
+            return null;
+        }
+    }
+
+    /** AE modu açıkça listelenmiyorsa (veya liste okunamıyorsa) desteklenmez. */
+    private boolean supportsAeMode(int aeMode) {
+        int[] modes = aeAvailableModes();
+        if (modes == null) return false;
+        for (int mode : modes) {
+            if (mode == aeMode) return true;
+        }
+        return false;
+    }
+
+    private boolean supportsAutoFlash() {
+        return hasFlashUnit()
+                && supportsAeMode(CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+    }
+
+    private boolean supportsAlwaysFlash() {
+        return hasFlashUnit()
+                && supportsAeMode(CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+    }
+
+    /** Tek kare flaş yedeği: flaş ünitesi + AE_ON ile FLASH_MODE_SINGLE. */
+    private boolean supportsSingleFlash() {
+        return hasFlashUnit() && supportsAeMode(CaptureRequest.CONTROL_AE_MODE_ON);
+    }
+
+    /** TORCH: flaş ünitesi + AE_ON (FLASH_MODE_TORCH ile birlikte). */
+    private boolean isTorchSupported() {
+        return hasFlashUnit() && supportsAeMode(CaptureRequest.CONTROL_AE_MODE_ON);
+    }
+
+    /**
+     * Önizleme ve flaşsız çekimler için geçerli AE modu: açıkça desteklenen
+     * ON, yoksa OFF, yoksa listenin ilki; liste okunamıyorsa güvenli OFF.
+     */
+    private int preferredAeMode() {
+        int[] modes = aeAvailableModes();
+        if (modes == null) return CaptureRequest.CONTROL_AE_MODE_OFF;
+        for (int mode : modes) {
+            if (mode == CaptureRequest.CONTROL_AE_MODE_ON) return mode;
+        }
+        for (int mode : modes) {
+            if (mode == CaptureRequest.CONTROL_AE_MODE_OFF) return mode;
+        }
+        return modes.length > 0 ? modes[0] : CaptureRequest.CONTROL_AE_MODE_OFF;
+    }
+
+    /**
+     * İstenen flaş modunu bu lens için güvenli/etkin moda çevirir.
+     * Desteklenmeyen AUTO/ON/TORCH OFF'a düşer; OFF her zaman geçerlidir.
+     */
+    private FlashMode resolveEffectiveFlashMode(FlashMode mode) {
+        if (mode == null) return FlashMode.OFF;
+        switch (mode) {
+            case AUTO:
+                return supportsAutoFlash() ? FlashMode.AUTO : FlashMode.OFF;
+            case ON:
+                return (supportsAlwaysFlash() || supportsSingleFlash())
+                        ? FlashMode.ON : FlashMode.OFF;
+            case TORCH:
+                return isTorchSupported() ? FlashMode.TORCH : FlashMode.OFF;
+            case OFF:
+            default:
+                return FlashMode.OFF;
         }
     }
 
     private void clearPendingCapture(int token) {
         if (pendingCaptureToken == token) {
+            cancelAutoPrecapture();
             pendingListener = null;
             captureInFlight = false;
             rawAttemptForPendingShot = false;
@@ -2198,17 +2708,21 @@ final class Camera2Controller implements CameraController {
     @Override
     public boolean setFlash(FlashMode mode) {
         if (mode == null) return false;
+        // İstenen seçim saklanır; lens değişince yeniden değerlendirilir.
         flashMode = mode;
         if (device == null) {
             torchOn = false;
             return false;
         }
-        if (mode == FlashMode.TORCH) {
-            if (!isTorchSupported()) {
-                torchOn = false;
-                refreshRepeatingIfActive();
-                return false;
-            }
+        FlashMode effective = resolveEffectiveFlashMode(mode);
+        if (mode != FlashMode.OFF && effective != mode) {
+            // Bu lens (ör. flaşsız ön kamera) modu desteklemiyor: isteği
+            // uygulamadan güvenli OFF ile tekrarlı isteği tazele.
+            torchOn = false;
+            refreshRepeatingIfActive();
+            return false;
+        }
+        if (effective == FlashMode.TORCH) {
             // Tekrarlı önizleme isteği AE_ON + FLASH_MODE_TORCH ile tazelenir;
             // vizör çalışmıyorsa startPreviewInternal() açar.
             torchOn = true;
@@ -2225,35 +2739,23 @@ final class Camera2Controller implements CameraController {
         if (device == null) return null;
         CameraCharacteristics chars = currentCharacteristics;
         if (chars == null) return null;
+        Boolean available;
         try {
-            Boolean available = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
-            if (available == null || !available) return new ArrayList<>();
-            int[] aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES);
-            List<FlashMode> out = new ArrayList<>();
-            boolean hasAutoFlash = false;
-            boolean hasAlwaysFlash = false;
-            boolean hasAeOn = false;
-            if (aeModes != null) {
-                for (int aeMode : aeModes) {
-                    if (aeMode == CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH) {
-                        hasAutoFlash = true;
-                    } else if (aeMode == CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH) {
-                        hasAlwaysFlash = true;
-                    } else if (aeMode == CaptureRequest.CONTROL_AE_MODE_ON) {
-                        hasAeOn = true;
-                    }
-                }
-            }
-            if (hasAutoFlash || aeModes == null) out.add(FlashMode.AUTO);
-            if (hasAlwaysFlash || aeModes == null) out.add(FlashMode.ON);
-            out.add(FlashMode.OFF);
-            // TORCH, FLASH_MODE_TORCH'un geçerli olduğu AE_ON ile çalışır.
-            if (hasAeOn || aeModes == null) out.add(FlashMode.TORCH);
-            return out;
+            available = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
         } catch (Exception e) {
             Log.w(TAG, "Flaş yetenekleri okunamadı", e);
             return null;
         }
+        // Flaş donanımı yoksa (ör. ön kamera) destekli mod listesi boştur;
+        // OFF arayüzde her zaman seçilebilir kalır.
+        if (available == null || !available) return new ArrayList<>();
+        List<FlashMode> out = new ArrayList<>();
+        if (supportsAutoFlash()) out.add(FlashMode.AUTO);
+        if (supportsAlwaysFlash() || supportsSingleFlash()) out.add(FlashMode.ON);
+        out.add(FlashMode.OFF);
+        // TORCH, FLASH_MODE_TORCH'un geçerli olduğu AE_ON ile çalışır.
+        if (isTorchSupported()) out.add(FlashMode.TORCH);
+        return out;
     }
 
     @Override
