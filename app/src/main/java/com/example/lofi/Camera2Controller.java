@@ -73,11 +73,12 @@ import java.util.concurrent.atomic.AtomicReference;
  *       isteği yalnızca tek SurfaceView yüzeyini hedefler.</li>
  *   <li>TORCH (Aşama 2): {@code FLASH_INFO_AVAILABLE} true ve desteklenen
  *       AE modlarında {@code CONTROL_AE_MODE_ON} varsa destek listesine girer;
- *       vizörde sürekli yanar, still capture'da {@code FLASH_MODE_TORCH} kalır,
- *       JPEG/başarısızlık bitişinde söner ve vizör yeniden başlayınca seçili
- *       ise geri açılır (Legacy ile aynı sıra). TORCH durumunda AE precapture
- *       tetiklemesi yapılmaz. Deklanşör sesi Camera2'de genel API ile
- *       ayarlanamadığı için yalnızca saklanır.</li>
+ *       vizörde sürekli yanar, still capture boyunca tekrarlı önizleme
+ *       durdurulmadan {@code FLASH_MODE_TORCH} ile devam eder (LED preview'den
+ *       JPEG teslimine kadar sönmez), JPEG/başarısızlık bitişinde söner ve
+ *       vizör yeniden başlayınca seçili ise geri açılır (Legacy ile aynı sıra).
+ *       TORCH durumunda AE precapture tetiklemesi yapılmaz. Deklanşör sesi
+ *       Camera2'de genel API ile ayarlanamadığı için yalnızca saklanır.</li>
  *   <li>Burst (Aşama 3a): {@code burst_frames} 1 ise tek kare yolu aynen
  *       korunur; 1'den büyükse aynı ayarlarla ardışık kareler JPEG baytı
  *       olarak biriktirilir, 64 satırlık bantlarda {@link BurstMerger} ile
@@ -107,7 +108,7 @@ final class Camera2Controller implements CameraController {
      */
     private static final long CAPTURE_WATCHDOG_MS = 4000L;
     /**
-     * AUTO flaş precapture dizisi için üst sınır. AE_STATE_CONVERGED /
+     * Flaş (AUTO/ON) precapture dizisi için üst sınır. AE_STATE_CONVERGED /
      * FLASH_REQUIRED beklenirken HAL takılırsa still capture yine gönderilir.
      */
     private static final long PRECAPTURE_TIMEOUT_MS = 700L;
@@ -208,8 +209,8 @@ final class Camera2Controller implements CameraController {
     private volatile Runnable burstDeadline;
 
     /**
-     * AUTO flaş ön çekim (precapture) durumu. Yalnızca tek bir çekim için
-     * etkindir; görev/oturum değişince veya hata/iptal yolunda iptal edilir.
+     * Flaş (AUTO/ON) ön çekim (precapture) durumu. Yalnızca tek bir çekim
+     * için etkindir; görev/oturum değişince veya hata/iptal yolunda iptal edilir.
      */
     private final Object precaptureLock = new Object();
     private boolean precaptureActive;
@@ -306,7 +307,7 @@ final class Camera2Controller implements CameraController {
         captureInFlight = false;
         torchOn = false;
         pendingListener = null;
-        cancelAutoPrecapture();
+        cancelFlashPrecapture();
         removeWatchdog();
         clearBurstState();
         closeSessionAndReaders();
@@ -1036,9 +1037,10 @@ final class Camera2Controller implements CameraController {
 
     @Override
     public void stopPreview() {
-        // Bekleyen AUTO ön çekimi varsa sessizce iptal et; aksi halde
-        // timeout/still geçişi durdurulmuş vizörü yeniden başlatmaya çalışır.
-        cancelAutoPrecapture();
+        // Bekleyen flaş ön çekimi (AUTO/ON) varsa sessizce iptal et; aksi
+        // halde timeout/still geçişi durdurulmuş vizörü yeniden başlatmaya
+        // çalışır.
+        cancelFlashPrecapture();
         synchronized (sessionLock) {
             previewRunning = false;
             torchOn = false;
@@ -1089,15 +1091,19 @@ final class Camera2Controller implements CameraController {
                 previewRunning = false;
                 return false;
             }
-            if (repeatingActive && previewRunning) return true;
+            boolean wantTorch = resolveEffectiveFlashMode(flashMode) == FlashMode.TORCH;
+            // TORCH seçimi ile tekrarlı isteğin fiziksel durumu uyuşmuyorsa
+            // (ör. TORCH çekimi bittiğinde söndürüldüyse) istek tazelenir.
+            if (repeatingActive && previewRunning && torchOn == wantTorch) return true;
             if (previewSurface() == null) {
                 previewRunning = false;
                 torchOn = false;
                 return false;
             }
-            // Legacy restoreTorchIfSelected ile aynı: vizör başlarken TORCH
-            // seçiliyse (ve bu lens için destekleniyorsa) geri açılır.
-            torchOn = resolveEffectiveFlashMode(flashMode) == FlashMode.TORCH;
+            // Legacy restoreTorchIfSelected ile aynı: vizör başlarken (veya
+            // TORCH çekimi bittikten sonra) TORCH seçiliyse ve bu lens için
+            // destekleniyorsa geri açılır.
+            torchOn = wantTorch;
             try {
                 CaptureRequest request = buildPreviewRequest(dev);
                 currentSession.setRepeatingRequest(request, null, bgHandler);
@@ -1173,13 +1179,18 @@ final class Camera2Controller implements CameraController {
     }
 
     /**
-     * AUTO flaş ön çekim dizisi için önizleme hedefli istek: AE
-     * {@code ON_AUTO_FLASH} + kapalı flaş. Tetikleyici isteği START,
-     * izleyen tekrarlı önizleme isteği IDLE taşır; böylece precapture
-     * dizisi kareler boyunca aynı AE modunda sürer.
+     * Flaş ön çekim (precapture) dizisi için önizleme hedefli istek.
+     * AUTO'da AE {@code ON_AUTO_FLASH}, ON'da (destekleniyorsa)
+     * {@code ON_ALWAYS_FLASH}; ALWAYS_FLASH yoksa güvenli {@code AE_ON} +
+     * still isteğinde {@code FLASH_MODE_SINGLE} yedeği kullanılır. Her üç
+     * durumda da önizleme isteği {@code FLASH_MODE_OFF} taşır (önizlemede
+     * flaş yakılmaz). Tetikleyici isteği START, izleyen tekrarlı önizleme
+     * isteği IDLE taşır; böylece precapture dizisi kareler boyunca aynı AE
+     * modunda sürer.
      */
-    private CaptureRequest buildAutoFlashPreviewRequest(CameraDevice dev,
-                                                        int precaptureTrigger)
+    private CaptureRequest buildFlashPrecapturePreviewRequest(CameraDevice dev,
+                                                              int precaptureTrigger,
+                                                              FlashMode shotFlashMode)
             throws CameraAccessException {
         Surface previewSurface = previewSurface();
         if (previewSurface == null) {
@@ -1190,8 +1201,17 @@ final class Camera2Controller implements CameraController {
                 CameraDevice.TEMPLATE_PREVIEW);
         builder.addTarget(previewSurface);
         applyBaseRequestSettings(builder);
-        builder.set(CaptureRequest.CONTROL_AE_MODE,
-                CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+        int aeMode;
+        if (shotFlashMode == FlashMode.ON && supportsAlwaysFlash()) {
+            aeMode = CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH;
+        } else if (shotFlashMode == FlashMode.AUTO && supportsAutoFlash()) {
+            aeMode = CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH;
+        } else {
+            // Tek kare flaş yedeği (AE_ON + FLASH_MODE_SINGLE) veya
+            // desteklenmeyen mod: güvenli tercih edilen AE modu.
+            aeMode = preferredAeMode();
+        }
+        builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode);
         builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
         builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, precaptureTrigger);
         return builder.build();
@@ -1249,10 +1269,11 @@ final class Camera2Controller implements CameraController {
      * güvenli biçimde yazar. Desteklenmeyen modlar (ör. flaşsız ön kamerada
      * AUTO/ON/TORCH) asla HAL'e gönderilmez; OFF'a indirgenir.
      *
-     * <p>AUTO'da precapture START tetikleyicisi burada yer almaz: ön çekim
-     * dizisi önizleme hedefli ayrı istekle yürütülür (bkz.
-     * {@link #startAutoPrecapture}). Still isteği yalnızca AUTO_FLASH modunu
-     * taşır; flaş, pozlama karesiyle birlikte çakar.</p>
+     * <p>AUTO ve ON'da precapture START tetikleyicisi burada yer almaz: ön
+     * çekim dizisi önizleme hedefli ayrı istekle yürütülür (bkz.
+     * {@link #startFlashPrecapture}). Still isteği AUTO'da AUTO_FLASH, ON'da
+     * ALWAYS_FLASH (yoksa AE_ON + FLASH_MODE_SINGLE) modunu taşır; flaş,
+     * pozlama karesiyle birlikte bir kez çakar.</p>
      */
     private void applyCommonRequestSettings(CaptureRequest.Builder builder, boolean still,
                                             FlashMode effectiveFlashMode) {
@@ -1391,12 +1412,13 @@ final class Camera2Controller implements CameraController {
         postCaptureWatchdog(shotToken);
         if (burstWanted > 1) postBurstDeadline(shotToken);
 
-        // AUTO: standart Camera2 precapture dizisi önce önizleme üzerinde
-        // yürütülür; AE hazır olunca/timeout'ta still isteği gönderilir.
-        // ON (tek kare flaş), OFF ve TORCH doğrudan still yolunu kullanır.
-        if (shotFlashMode == FlashMode.AUTO
-                && startAutoPrecapture(shotToken, dev, currentSession,
-                currentJpegReader)) {
+        // AUTO ve ON (tek kare flaş): standart Camera2 precapture dizisi önce
+        // önizleme üzerinde yürütülür; AE hazır olunca/timeout'ta still
+        // isteği gönderilir (ON'da ALWAYS_FLASH / yedekte SINGLE).
+        // OFF ve TORCH doğrudan still yolunu kullanır.
+        if ((shotFlashMode == FlashMode.AUTO || shotFlashMode == FlashMode.ON)
+                && startFlashPrecapture(shotToken, dev, currentSession,
+                currentJpegReader, shotFlashMode)) {
             return true;
         }
         boolean started = issueStillCaptureSequence(shotToken, shotFlashMode,
@@ -1411,10 +1433,12 @@ final class Camera2Controller implements CameraController {
 
     /**
      * Still capture dizisini (en fazla iki deneme: RAW'lı ilk deneme, gerekirse
-     * JPEG-only retry) başlatır. Tekrarlı önizlemeyi durdurur, still isteğini
-     * gönderir. Başarısızlıkta bekleyen durumu temizlemek çağıranın işidir;
-     * böylece doğrudan çağrıda {@code capture()} false dönebilir, async
-     * precapture sonrası çağrıda {@link #failCapture(int)} bildirebilir.
+     * JPEG-only retry) başlatır. TORCH dışındaki modlarda tekrarlı önizlemeyi
+     * durdurur; TORCH'ta önizleme FLASH_MODE_TORCH ile çalışmaya devam eder ve
+     * LED JPEG teslimine kadar sönmez. Still isteğini gönderir. Başarısızlıkta
+     * bekleyen durumu temizlemek çağıranın işidir; böylece doğrudan çağrıda
+     * {@code capture()} false dönebilir, async precapture sonrası çağrıda
+     * {@link #failCapture(int)} bildirebilir.
      */
     private boolean issueStillCaptureSequence(final int token,
                                               final FlashMode shotFlashMode,
@@ -1437,17 +1461,20 @@ final class Camera2Controller implements CameraController {
                 boolean sessionMatched;
                 synchronized (sessionLock) {
                     sessionMatched = session == currentSession;
-                    if (sessionMatched) {
+                    if (sessionMatched && !torchShot) {
                         if (repeatingActive) {
                             try { currentSession.stopRepeating(); }
                             catch (Exception ignored) { }
                             repeatingActive = false;
                         }
                         previewRunning = false;
-                        // Tekrarlı istek durdu; TORCH bu arada fiziksel olarak söner.
-                        // Still isteği aşağıda TORCH'u yeniden uygular.
+                        // Tekrarlı istek durdu; TORCH dışı modlarda flaş kapalı.
                         torchOn = false;
                     }
+                    // TORCH çekiminde tekrarlı önizleme isteği FLASH_MODE_TORCH
+                    // ile çalışmaya devam eder; stopRepeating çağrılmaz, böylece
+                    // LED preview'den JPEG teslimine kadar açık kalır. Still
+                    // isteği de aşağıda AE_ON + FLASH_MODE_TORCH taşır.
                 }
                 if (!sessionMatched) {
                     // Oturum bu arada yenilendi; deneme başarısız sayılıp
@@ -1488,21 +1515,27 @@ final class Camera2Controller implements CameraController {
     }
 
     // ------------------------------------------------------------------
-    // AUTO flaş precapture dizisi (standart Camera2 akışı)
+    // Flaş precapture dizisi (AUTO ve ON; standart Camera2 akışı)
     // ------------------------------------------------------------------
 
     /**
-     * AUTO flaş için precapture dizisini başlatır: önizleme hedefli tek bir
-     * istekle {@code AE_PRECAPTURE_TRIGGER_START} gönderilir, tekrarlı önizleme
-     * isteği AE durumunu izleyen callback ile IDLE tetikleyiciye döner.
-     * Sonuçlar bgHandler'da işlenir; hazır olunca veya timeout'ta still
-     * capture'a geçilir.
+     * AUTO veya ON flaş için precapture dizisini başlatır: önizleme hedefli tek
+     * bir istekle {@code AE_PRECAPTURE_TRIGGER_START} gönderilir, tekrarlı
+     * önizleme isteği AE durumunu izleyen callback ile IDLE tetikleyiciye
+     * döner. Sonuçlar bgHandler'da işlenir; AE_STATE hazır olunca veya
+     * timeout'ta still capture'a geçilir. Böylece ON modunda da flaş, önceden
+     * tetiklenip kaybolmak yerine AE hazır olduktan sonra still kareyle bir
+     * kez çakar.
      *
      * @return dizi başlatıldıysa true; false ise çağıran doğrudan still dener
      */
-    private boolean startAutoPrecapture(final int token, final CameraDevice dev,
-                                        final CameraCaptureSession currentSession,
-                                        final ImageReader currentJpegReader) {
+    private boolean startFlashPrecapture(final int token, final CameraDevice dev,
+                                         final CameraCaptureSession currentSession,
+                                         final ImageReader currentJpegReader,
+                                         final FlashMode shotFlashMode) {
+        if (shotFlashMode != FlashMode.AUTO && shotFlashMode != FlashMode.ON) {
+            return false;
+        }
         if (token != cameraSession || device != dev || session != currentSession
                 || jpegReader != currentJpegReader) {
             return false;
@@ -1532,28 +1565,31 @@ final class Camera2Controller implements CameraController {
         CaptureRequest triggerRequest;
         try {
             normalPreview = buildPreviewRequest(dev);
-            precapturePreview = buildAutoFlashPreviewRequest(dev,
-                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
-            triggerRequest = buildAutoFlashPreviewRequest(dev,
-                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
+            precapturePreview = buildFlashPrecapturePreviewRequest(dev,
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE,
+                    shotFlashMode);
+            triggerRequest = buildFlashPrecapturePreviewRequest(dev,
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
+                    shotFlashMode);
         } catch (Exception e) {
-            cancelAutoPrecapture();
-            Log.w(TAG, "AUTO flaş precapture isteği kurulamadı", e);
+            cancelFlashPrecapture();
+            Log.w(TAG, "Flaş precapture isteği kurulamadı", e);
             return false;
         }
         try {
             synchronized (sessionLock) {
                 if (token != cameraSession || device != dev
                         || session != currentSession) {
-                    cancelAutoPrecapture();
+                    cancelFlashPrecapture();
                     return false;
                 }
                 // Tek isteklik START tetikleyicisi; tekrarlı önizleme isteği
-                // AUTO_FLASH + IDLE ile diziyi sürdürür ve sonuçları izler.
+                // AUTO_FLASH/ALWAYS_FLASH + IDLE ile diziyi sürdürür ve
+                // sonuçları izler.
                 int triggerSequence = currentSession.capture(
                         triggerRequest, callback, handler);
                 if (triggerSequence < 0) {
-                    cancelAutoPrecapture();
+                    cancelFlashPrecapture();
                     return false;
                 }
                 currentSession.setRepeatingRequest(
@@ -1562,8 +1598,8 @@ final class Camera2Controller implements CameraController {
                 previewRunning = true;
             }
         } catch (Exception e) {
-            cancelAutoPrecapture();
-            Log.w(TAG, "AUTO flaş precapture başlatılamadı", e);
+            cancelFlashPrecapture();
+            Log.w(TAG, "Flaş precapture başlatılamadı", e);
             boolean restored = false;
             // Önizlemeyi callback'siz normal istekle geri kurmayı dene.
             try {
@@ -1623,15 +1659,15 @@ final class Camera2Controller implements CameraController {
                     CameraCaptureSession captureSession,
                     CaptureRequest captureRequest,
                     CaptureFailure failure) {
-                Log.w(TAG, "AUTO flaş precapture isteği başarısız: "
+                Log.w(TAG, "Flaş precapture isteği başarısız: "
                         + (failure != null ? failure.getReason() : -1));
-                failAutoPrecapture(token, sequence);
+                failFlashPrecapture(token, sequence);
             }
 
             @Override
             public void onCaptureSequenceAborted(
                     CameraCaptureSession captureSession, int seq) {
-                failAutoPrecapture(token, sequence);
+                failFlashPrecapture(token, sequence);
             }
         };
     }
@@ -1694,8 +1730,8 @@ final class Camera2Controller implements CameraController {
         issueStillAfterPrecapture(token);
     }
 
-    /** Etkin AUTO ön çekimini hata olarak kapatır ve çekimi başarısız bildirir. */
-    private void failAutoPrecapture(final int token, final int sequence) {
+    /** Etkin flaş ön çekimini hata olarak kapatır ve çekimi başarısız bildirir. */
+    private void failFlashPrecapture(final int token, final int sequence) {
         Runnable timeout;
         synchronized (precaptureLock) {
             if (!precaptureActive || precaptureToken != token
@@ -1711,8 +1747,8 @@ final class Camera2Controller implements CameraController {
         failCapture(token);
     }
 
-    /** Etkin AUTO ön çekimini sessizce iptal eder (kapanış/hata/temizlik). */
-    private void cancelAutoPrecapture() {
+    /** Etkin flaş ön çekimini (AUTO/ON) sessizce iptal eder (kapanış/hata/temizlik). */
+    private void cancelFlashPrecapture() {
         Runnable timeout;
         synchronized (precaptureLock) {
             precaptureActive = false;
@@ -1724,8 +1760,8 @@ final class Camera2Controller implements CameraController {
     }
 
     /**
-     * PrecAPI tamamlandıktan/timeout'tan sonra tetikleyiciyi IDLE'a çevirir,
-     * tekrarlı önizlemeyi durdurup still capture dizisini başlatır.
+     * PrecAPI (AUTO/ON) tamamlandıktan/timeout'tan sonra tetikleyiciyi IDLE'a
+     * çevirir, tekrarlı önizlemeyi durdurup still capture dizisini başlatır.
      */
     private void issueStillAfterPrecapture(final int token) {
         if (token != cameraSession || !captureInFlight
@@ -1807,9 +1843,14 @@ final class Camera2Controller implements CameraController {
                 }
                 neutralizeJpegOrientation(jpeg);
                 clearPendingCapture(token);
-                captureListener.onJpegCaptured(jpeg, token);
-                turnOffTorchForToken(token);
-                startPreviewInternal();
+                try {
+                    captureListener.onJpegCaptured(jpeg, token);
+                } finally {
+                    // JPEG teslim edildi; TORCH ancak burada (veya hata/iptal/
+                    // kapanışta) söndürülür, still çekim boyunca açık kalır.
+                    turnOffTorchForToken(token);
+                    startPreviewInternal();
+                }
             } catch (Exception e) {
                 Log.w(TAG, "JPEG görüntüsü işlenemedi", e);
                 // Bekleyen çekim varsa watchdog failCapture ile kapatır;
@@ -2025,7 +2066,7 @@ final class Camera2Controller implements CameraController {
 
     private void failCapture(int token) {
         if (!captureInFlight || pendingCaptureToken != token) return;
-        cancelAutoPrecapture();
+        cancelFlashPrecapture();
         boolean finishing;
         boolean hasFrames;
         synchronized (burstLock) {
@@ -2056,9 +2097,13 @@ final class Camera2Controller implements CameraController {
         Listener captureListener = pendingListener;
         clearPendingCapture(token);
         abandonRawPendingForToken(token);
-        if (captureListener != null) captureListener.onCaptureFailed(token);
-        turnOffTorchForToken(token);
-        startPreviewInternal();
+        try {
+            if (captureListener != null) captureListener.onCaptureFailed(token);
+        } finally {
+            // Hata/timeout yolunda da flaş güvenle söndürülür ve vizör geri kurulur.
+            turnOffTorchForToken(token);
+            startPreviewInternal();
+        }
     }
 
     /**
@@ -2084,10 +2129,11 @@ final class Camera2Controller implements CameraController {
             shotFlashMode = burstFlashMode;
             torchShot = burstTorchShot;
         }
-        // AUTO flaşta JPEG-only retry da precapture dizisinden geçer; aksi
-        // halde flaş kareyle çakmayabilirdi.
-        if (shotFlashMode == FlashMode.AUTO
-                && startAutoPrecapture(token, dev, currentSession, currentJpegReader)) {
+        // AUTO ve ON flaşta JPEG-only retry da precapture dizisinden geçer;
+        // aksi halde flaş kareyle çakmayabilirdi.
+        if ((shotFlashMode == FlashMode.AUTO || shotFlashMode == FlashMode.ON)
+                && startFlashPrecapture(token, dev, currentSession,
+                currentJpegReader, shotFlashMode)) {
             return true;
         }
         try {
@@ -2255,9 +2301,12 @@ final class Camera2Controller implements CameraController {
             }
         }
         clearPendingCapture(token);
-        captureListener.onJpegCaptured(deliver, token);
-        turnOffTorchForToken(token);
-        startPreviewInternal();
+        try {
+            captureListener.onJpegCaptured(deliver, token);
+        } finally {
+            turnOffTorchForToken(token);
+            startPreviewInternal();
+        }
     }
 
     /**
@@ -2432,11 +2481,17 @@ final class Camera2Controller implements CameraController {
 
     /**
      * Çekim bitişinde TORCH'u söndürür (Legacy {@code finally} sırası).
-     * Oturum değişmişse yeni oturumun durumuna dokunmaz.
+     * Oturum değişmişse yeni oturumun durumuna dokunmaz. TORCH çekiminde
+     * önizleme tekrarlı isteği çekim boyunca durdurulmadığı için LED ancak
+     * tekrarlı istek FLASH_MODE_OFF ile tazelenerek söndürülür; seçili mod
+     * hâlâ TORCH ise sonraki {@link #startPreviewInternal()} bunu yeniden açar
+     * (Legacy {@code restoreTorchIfSelected}).
      */
     private void turnOffTorchForToken(int token) {
         if (token != cameraSession) return;
+        boolean hadTorch = torchOn;
         torchOn = false;
+        if (hadTorch) refreshRepeatingIfActive();
     }
 
     /**
@@ -2534,7 +2589,7 @@ final class Camera2Controller implements CameraController {
 
     private void clearPendingCapture(int token) {
         if (pendingCaptureToken == token) {
-            cancelAutoPrecapture();
+            cancelFlashPrecapture();
             pendingListener = null;
             captureInFlight = false;
             rawAttemptForPendingShot = false;
